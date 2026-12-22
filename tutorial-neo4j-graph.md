@@ -295,6 +295,13 @@ curl -s -u "neo4j:$IOT_PASSWORD" -H "Content-Type: application/json" \
   -d '{"statement": "MATCH (e:Equipment)-[:hasValuesOf]->(p) RETURN e.name, collect(p.name)"}'
 ```
 
+## Asking questions with AI
+
+UA Cloud AI gives AI applications access to this graph, so you can ask in plain
+language instead of writing Cypher. It looks up a station in the graph and then
+reads its values from InfluxDB, and it cannot change the graph. See
+[Asking Questions with AI (MCP)](./README.md#asking-questions-with-ai-mcp).
+
 ## Extending the graph
 
 ### Your own OPC UA servers
@@ -420,15 +427,15 @@ later, first run this in Neo4j Browser:
 ALTER CURRENT USER SET PASSWORD FROM '<old password>' TO '<new password>'
 ```
 
-Then give Telegraf the new one:
+Then give Telegraf and UA Cloud AI the new one:
 
 ```bash
 kubectl patch secret neo4j-auth -n cloud -p '{"stringData":{"NEO4J_PASSWORD":"<new password>"}}'
-kubectl rollout restart deployment/telegraf -n cloud
+kubectl rollout restart deployment/telegraf deployment/ua-cloudai -n cloud
 ```
 
-> Applying `cloud.yaml` again sets the Secret back to `IOT_PASSWORD`, and Telegraf
-> and the seed Job can then no longer log in. To make the change permanent, replace
+> Applying `cloud.yaml` again sets the Secret back to `IOT_PASSWORD`, and Telegraf,
+> UA Cloud AI and the seed Job can then no longer log in. To make the change permanent, replace
 > `${IOT_PASSWORD}` in the `neo4j-auth` Secret with a variable of its own, such as
 > `${GRAPH_PASSWORD}`, and add it to the variable list of the `envsubst` command.
 

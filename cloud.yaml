@@ -4947,12 +4947,13 @@ spec:
 # to agentic AI applications such as Claude Desktop, VS Code or any web-based
 # MCP test client.
 #
-# It does not read the historian directly. Instead it fronts the two APIs that
-# already exist in this solution, and presents them as 14 tools:
-#   - the I3X server (i3x4influx) for the semantic ISA-95 graph, and
-#   - UA Cloud Action's OPC UA Web API for the raw address space.
+# It does not read the historian directly. Instead it fronts three interfaces
+# that already exist in this solution, and presents them as 18 tools:
+#   - the I3X server (i3x4influx) for the semantic ISA-95 graph,
+#   - UA Cloud Action's OPC UA Web API for the raw address space, and
+#   - Neo4j for what the data means and how it is connected.
 #
-# The two APIs overlap but their identifiers are NOT interchangeable (I3X uses
+# The first two overlap but their identifiers are NOT interchangeable (I3X uses
 # elementId, OPC UA uses NodeId), so the server also exposes an orientation
 # tool that explains to the model which interface to use for which question.
 #
@@ -4978,8 +4979,9 @@ spec:
       nodeSelector:
         "kubernetes.io/os": linux
       initContainers:
-        # Both backends must be answering before the MCP server advertises its
-        # tools, otherwise the first thing an agent sees is a connection error.
+        # Both telemetry backends must be answering before the MCP server
+        # advertises its tools, otherwise the first thing an agent sees is a
+        # connection error. Neo4j is not waited for: only its own tools need it.
         - name: wait-for-backends
           image: busybox:1.38
           command:
@@ -5012,9 +5014,18 @@ spec:
             # --- Downstream: UA Cloud Action OPC UA Web API ---
             - name: OPCUA_WEBAPI_BASE_URL
               value: "http://ua-cloudaction.cloud.svc.cluster.local:8082"
-            # Both backends accept the same demo credentials, so IOT_USERNAME /
-            # IOT_PASSWORD cover both. Use I3X_USERNAME / OPCUA_WEBAPI_USERNAME
-            # (and their passwords) if you split them.
+            # --- Downstream: Neo4j knowledge graph ---
+            # The user is always "neo4j", the server's default.
+            - name: NEO4J_BASE_URL
+              value: "http://neo4j.cloud.svc.cluster.local:7474"
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: neo4j-auth
+                  key: NEO4J_PASSWORD
+            # I3X and UA Cloud Action accept the same demo credentials, so
+            # IOT_USERNAME / IOT_PASSWORD cover both. Use I3X_USERNAME /
+            # OPCUA_WEBAPI_USERNAME (and their passwords) if you split them.
             - name: IOT_USERNAME
               value: "${IOT_USERNAME}"
             - name: IOT_PASSWORD

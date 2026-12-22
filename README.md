@@ -312,8 +312,8 @@ metadata graph.
 - **ua-cloudai** — an **[MCP](https://modelcontextprotocol.io)
   server** that makes the plant available to agentic AI applications such as
   Claude Desktop or VS Code. It does not read the historian itself; it fronts the
-  **i3X API** and **UA Cloud Action's OPC UA Web API** and presents them as 14
-  tools. It is **read-only** — there is no write, method-call or actuation path.
+  **i3X API**, **UA Cloud Action's OPC UA Web API** and the **Neo4j graph** and
+  presents them as 18 tools. It is **read-only** — there is no write, method-call or actuation path.
   See [Asking Questions with AI (MCP)](#asking-questions-with-ai-mcp).
 
 **Configuration resources**
@@ -323,7 +323,7 @@ metadata graph.
 | `influxdb-auth` | Secret | Holds the `INFLUX_TOKEN` used by InfluxDB (admin), Telegraf (write), Grafana (query), and UA Cloud Action (query). Supplied at deploy time via `${INFLUX_TOKEN}`. |
 | `cloud-services-tls` | Secret | Certificate and key used by the .NET services to serve HTTPS. **Created manually before applying `cloud.yaml`** — see [Enabling TLS](#enabling-tls). |
 | `telegraf-conf` | ConfigMap | Telegraf configuration (MQTT inputs + InfluxDB and Neo4j outputs) and `opcua_graph.star`, the script that turns a metadata message into graph nodes. |
-| `neo4j-auth` | Secret | Password for Neo4j, used by the database, Telegraf and the seed Job. Reuses `${IOT_PASSWORD}`; the user is always `neo4j`. |
+| `neo4j-auth` | Secret | Password for Neo4j, used by the database, Telegraf, the seed Job and UA Cloud AI. Reuses `${IOT_PASSWORD}`; the user is always `neo4j`. |
 | `neo4j-seed-models`, `neo4j-seed` | ConfigMaps | The Station nodeset and the ISA-95 Thing Models, and the script that loads them. |
 | `mosquitto-conf` | ConfigMap | Mosquitto broker configuration (TLS listener, authentication, persistence). |
 | `ua-cloudpublisher-settings` | ConfigMap | Seeds the Publisher's `settings.json` (broker connection, topics, metadata) and `persistency.json` (published nodes for the simulated line) on first start. |
@@ -599,7 +599,7 @@ Most images are pinned to an explicit version (`grafana/grafana:13.1.1`,
 `influxdb:2.9`, …), so bumping one means editing the tag in the manifest and
 re-applying — the new tag is not in the local cache, so K3s fetches it.
 
-**The following four OPC Foundation and two external components are different.** They track a floating
+**The following OPC Foundation and external components are different.** They track a floating
 `:main` tag:
 
 ```
@@ -607,6 +607,9 @@ ghcr.io/opcfoundation/ua-edgetranslator:main
 ghcr.io/opcfoundation/ua-edgetranslator-drivers:main
 ghcr.io/opcfoundation/ua-cloudcommander:main
 ghcr.io/opcfoundation/ua-cloudaction:main
+ghcr.io/opcfoundation/ua-cloudinitiative-cloudai:main
+ghcr.io/opcfoundation/ua-cloudinitiative-i3x4influx:main
+ghcr.io/opcfoundation/ua-dataprocessor:main
 ghcr.io/barnstee/ua-cloudpublisher:main
 ghcr.io/digitaltwinconsortium/manufacturingontologies:main
 ```
@@ -1699,19 +1702,36 @@ open standard agentic AI applications use to reach external systems. Point a
 model at it and you can ask *"which station had the lowest OEE last shift, and
 what was its downtime?"* in plain language.
 
-It does **not** query the historian itself. It fronts the two APIs this solution
-already exposes and presents them as **14 tools**:
+It does **not** query the historian itself. It fronts three interfaces this
+solution already has and presents them as **18 tools**:
 
 | Group | Tools | What it is good for |
 |---|---|---|
-| **Orientation** | `describe_available_data`, `check_connectivity` | Explains the two interfaces and which to use; reports each backend separately when something is wrong. |
+| **Orientation** | `describe_available_data`, `check_connectivity` | Explains the three interfaces and which to use; reports each backend separately when something is wrong. |
 | **i3X** (9 tools) | `i3x_browse_hierarchy`, `i3x_get_related_objects`, `i3x_read_current_values`, `i3x_read_history`, … | The **semantic graph** — walking the ISA-95 hierarchy and following typed relationships. |
 | **OPC UA Web API** (3 tools) | `opcua_browse_nodes`, `opcua_read_values`, `opcua_read_history` | The **raw address space** — reading specific nodes by `NodeId`. |
+| **Neo4j** (4 tools) | `neo4j_describe_equipment`, `neo4j_search`, `neo4j_get_schema`, `neo4j_query` | The **knowledge graph** — what a station is, which OPC UA type and ISA-95 concept are behind it, and how things are connected. It holds no measured values. |
 
-> ℹ️ **Why an orientation tool?** The two APIs overlap but their identifiers are
-> **not interchangeable** — i3X uses `elementId`, OPC UA uses `NodeId`. A model
-> that guesses will silently pick the wrong one, so `describe_available_data`
-> tells it which interface answers which kind of question before it starts.
+> ℹ️ **Why an orientation tool?** i3X and the OPC UA Web API overlap but their
+> identifiers are **not interchangeable** — i3X uses `elementId`, OPC UA uses
+> `NodeId`. A model that guesses will silently pick the wrong one, so
+> `describe_available_data` tells it which interface answers which kind of
+> question before it starts.
+
+The graph connects the two: `neo4j_describe_equipment` finds a station by name
+and returns both ids for each of its values, so the model can read them without
+browsing first. Questions that make use of it:
+
+- *"What type of machine is the test station, and what does its status value mean?"*
+- *"Which values do all stations have in common?"*
+- *"Which ISA-95 concepts are used by line 1?"*
+
+The model can also write its own Cypher queries. They cannot change the graph:
+Neo4j runs them in read mode, and UA Cloud AI refuses `LOAD CSV` and procedure
+calls, which that mode does not cover. If Neo4j is not running, the other tools
+keep working. See
+[Exploring the OPC UA Metadata as a Graph](./tutorial-neo4j-graph.md) for what
+the graph contains.
 
 ### Checking it is running
 
@@ -1803,7 +1823,8 @@ npx @modelcontextprotocol/inspector
 This also requires Node.js, and prints a `http://localhost:6274` URL to open. Set
 **Transport** to `Streamable HTTP`, **URL** to `https://cloudai.plant.local/mcp`,
 and add an `Authorization` header with the same base64 value as above. You should
-see all 14 tools.
+see all 18 tools. If the `neo4j_` tools are missing, the device still runs an
+older image; see [Updating the Container Images](#updating-the-container-images).
 
 > ℹ️ MCP Inspector runs on **your** machine, not the Pi. It therefore needs the
 > `*.plant.local` hostnames in its own hosts file, and must trust (or skip) the
@@ -2002,6 +2023,7 @@ and what to change before an internet-exposed or production deployment.
       |
       |   [AI agent / MCP client] --(MCP over HTTPS, basic auth)--> [UA Cloud AI] --+--> [i3X :8084]
       |            Boundary D: AI client <-> plant (read-only)                      +--> [UA Cloud Action Web API :8082]
+      |                                                                             +--> [Neo4j :7474]
       |
       |  Boundary B: operator <-> web UIs (:8080/:8081/:8086/:7474/:7687/:3000/:9443, basic auth)
       |              UA Cloud Action, Cloud Library, i3X and UA Cloud AI are ClusterIP-only and reachable
@@ -2020,7 +2042,7 @@ the K3s node itself (root of trust for all `hostPath` data). The **i3X API**
 (`i3x.plant.local`) is a further read path to the same telemetry, so it inherits the value
 of the data it exposes. The **Neo4j graph** holds no measured values, but it is a map
 of the plant: every server, its location, and every variable it publishes. **UA Cloud AI** is a read path on top of
-*both* APIs, so it inherits the union of what they expose — and because it is
+all three, so it inherits the union of what they expose — and because it is
 driven in natural language, it lowers the expertise needed to exploit that access.
 Note also that **Boundary D extends outside the cluster entirely** whenever the
 MCP client is a hosted AI service, since tool results are sent onward for
@@ -2074,7 +2096,7 @@ configuration. The residual risk is the part to act on: see
 - **MQTT Explorer (`:4000`) has no authentication of its own, so anyone who can reach it can publish to any topic — including `commands`**
 - **Modbus TCP has no authentication whatsoever by protocol design** — the simulator (and any real Modbus device) trusts every caller
 - **The i3X API shares the same `IOT_USERNAME` / `IOT_PASSWORD` as everything else**, so it grants no separate identity and a single leaked credential opens it too
-- **UA Cloud AI reuses that same credential pair both inbound and outbound**, so one leak exposes the MCP endpoint and, through it, both backends
+- **UA Cloud AI reuses that same credential pair both inbound and outbound**, so one leak exposes the MCP endpoint and, through it, all of its backends
 - **The MCP endpoint serves anonymously if `MCP_USERNAME`/`MCP_PASSWORD` are left unset** — it warns loudly at startup, but nothing prevents it
 - **The .NET services trust `X-Forwarded-For` / `X-Forwarded-Proto` from any source.** They must, because the ingress pod's address is not known in advance, so `KnownIPNetworks`/`KnownProxies` are cleared. This is safe *only* because those services are `ClusterIP`-only and unreachable except through the ingress — exposing any of them directly would let a caller forge its apparent client IP and scheme, defeating IP-based rate limiting and any scheme-dependent logic
 
@@ -2110,6 +2132,7 @@ configuration. The residual risk is the part to act on: see
 - **Modbus traffic is plaintext and unauthenticated**, so anything on the pod network can read or write the simulated device's registers
 - **i3X is a read-only projection, so it cannot alter stored telemetry** — and it is now reachable from outside only over HTTPS through the ingress, so responses can no longer be altered in flight by a passive network attacker
 - **UA Cloud AI cannot tamper with anything by design** — it exposes no write, method-call or actuation tool — but it can be *misled*: it faithfully relays whatever the backends return, so a compromised backend misrepresents the plant to the model
+- **UA Cloud AI logs in to Neo4j as its administrator**, because the Community edition has no read-only role. What stops a query written by the model from changing the graph is Neo4j's read mode, set by UA Cloud AI on every request, not the permissions of the account
 - **A model acting on UA Cloud AI's output may drive changes through other paths** (an operator acting on its answer, or UA Cloud Action's feedback loop), so its read-only boundary does not by itself make downstream effects safe
 - **Credentials are injected by `envsubst` at apply time with no validation**, so an unset or mistyped variable is silently substituted as an empty string or literal text across every manifest. The cluster then runs with credentials nobody intended, and the failure surfaces later as unrelated-looking authentication errors rather than at deploy time
 
@@ -2163,6 +2186,7 @@ configuration. The residual risk is the part to act on: see
 - **Every .NET web UI and API is reachable only over HTTPS**, through the ingress, so credentials and returned data cannot cross the network in cleartext (see [Enabling TLS](#enabling-tls))
 - **Plain-HTTP requests are redirected to HTTPS before reaching the application**, so a mistyped `http://` URL cannot leak credentials — the redirect is issued by the ingress, ahead of any authentication challenge
 - **UA Cloud AI caps how much any one tool call returns** (`MCP_MAX_RESULTS`, default 200), so a single broad request cannot trivially export the whole address space
+- **UA Cloud AI refuses `LOAD CSV` and procedure calls in graph queries**, so a manipulated model cannot use Neo4j to send data to, or fetch it from, another host
 
 **Residual risk / gaps**
 
@@ -2205,7 +2229,7 @@ configuration. The residual risk is the part to act on: see
 - Neo4j has a memory limit and a capped transaction log, and Telegraf reads the metadata topic separately for each database, so a stopped or overloaded Neo4j does not hold up InfluxDB
 - The Data Processor polls on a fixed interval rather than continuously
 - i3X caches metadata (`I3X_METADATA_CACHE_SECONDS`) and bounds its browse and latest-value lookups to fixed time ranges rather than scanning the whole bucket
-- UA Cloud AI caps results per call (`MCP_MAX_RESULTS`) and bounds every backend request with a timeout (`HTTP_TIMEOUT_SECONDS`), so one tool call cannot hang indefinitely
+- UA Cloud AI caps results per call (`MCP_MAX_RESULTS`) and bounds every backend request with a timeout (`HTTP_TIMEOUT_SECONDS`), so one tool call cannot hang indefinitely; graph queries are stopped inside Neo4j after 30 seconds (`NEO4J_QUERY_TIMEOUT_SECONDS`)
 - The Cloud Library's Data Protection key ring is persisted to a `hostPath` volume (`/cloudlib-dpkeys`), so cookies and antiforgery tokens survive restarts and upgrades
 
 **Residual risk / gaps**
@@ -2216,7 +2240,7 @@ configuration. The residual risk is the part to act on: see
 - A single node is a single point of failure
 - The broker persists to `hostPath` (`/mosquitto`), reducing message loss on restart though the single node remains a SPOF
 - UA Cloud Action's rate limit still needs tuning for your environment
-- **Neo4j has no query timeout configured**, so one expensive query can occupy it until it is cancelled
+- **Neo4j has no query timeout configured**, so one expensive query sent directly, for example from Neo4j Browser, can occupy it until it is cancelled
 - **No rate limit or result cap on the i3X API**, so a client may open many concurrent `stream` subscriptions or request unbounded history ranges
 - **UA Cloud AI has no rate limiter**, so while each individual call is capped, nothing bounds how many calls an agent makes per second
 
@@ -2245,14 +2269,14 @@ configuration. The residual risk is the part to act on: see
 - Containers run with default (often root) user and no `securityContext`
 - No `NetworkPolicy` isolation between pods
 - The InfluxDB token is an all-powerful admin token
-- **The Neo4j Community edition has no roles**: Telegraf, the seed Job and everyone who uses Neo4j Browser log in as the same administrator and can change or delete the graph
+- **The Neo4j Community edition has no roles**: Telegraf, the seed Job, UA Cloud AI and everyone who uses Neo4j Browser log in as the same administrator, and all but UA Cloud AI can change or delete the graph
 - **UA Data Processor only ever reads, but is handed the same admin token rather than a read-only one**
 - **Portainer is bound to `cluster-admin`, so compromising it compromises the cluster**
 - **The Cloud Library's API account shares the single `IOT_PASSWORD` used everywhere else, so one leaked credential grants model-store write access**
 - Commander bridges IT→OT with method-call/write capability and no fine-grained authorization
 - No RBAC scoping for the workloads
 - **i3X authorization is all-or-nothing**: any caller who authenticates sees the entire hierarchy, with no per-site, per-line or per-tag scoping
-- **UA Cloud AI inherits that all-or-nothing scope and cannot narrow it**, so every agent sees everything both backends expose; its read-only boundary limits *what kind* of access is possible, not *how much*
+- **UA Cloud AI inherits that all-or-nothing scope and cannot narrow it**, so every agent sees everything its backends expose; its read-only boundary limits *what kind* of access is possible, not *how much*
 
 
 ### Production Hardening Recommendations
