@@ -303,6 +303,7 @@ metadata graph.
   OPC UA telemetry back out of InfluxDB and calculates a **Product Carbon
   Footprint (PCF)** and a **Digital Battery Passport**, publishing the results as
   OPC UA Information Models into the Cloud Library above.
+  [Paused by default](#ua-data-processor-pcf-and-battery-passport).
 - **i3x4influx** — an **[i3X](https://i3x.dev) server over InfluxDB**. It exposes
   the telemetry already in the `mqtt` bucket through the vendor-neutral i3X REST
   API, so clients can browse the data as an **ISA-95 hierarchy** and follow typed
@@ -1504,8 +1505,9 @@ are succeeding.
 
 > ⚠️ **Restart UA Data Processor after registering.** UA Data Processor
 > authenticates against the Cloud Library as `IOT_USERNAME`, and that account
-> does not exist until you register it. Once you have registered, restart
-> the processor so it signs in with the new account:
+> does not exist until you register it. If the processor is running (it is
+> [paused by default](#ua-data-processor-pcf-and-battery-passport)), restart it
+> once you have registered so it signs in with the new account:
 >
 > ```sh
 > kubectl rollout restart deployment/ua-dataprocessor -n cloud
@@ -1535,6 +1537,16 @@ results are published as OPC UA Information Models into the
 [UA Cloud Library](#ua-cloud-library-for-digital-product-passports), which acts as the DPP
 store — so the DPP is generated from real production data rather than
 assembled by hand after the fact.
+
+> ⚠️ **Paused by default.** UA Data Processor is deployed with `replicas: 0`, so
+> no new passports are created until you start it. Start it when you need passports, and pause it again afterwards:
+>
+> ```sh
+> kubectl scale deployment/ua-dataprocessor -n cloud --replicas=1
+> kubectl scale deployment/ua-dataprocessor -n cloud --replicas=0
+> ```
+>
+> Re-applying [`cloud.yaml`](./cloud.yaml) pauses it again.
 
 It is a headless worker with no web UI, so watch it with:
 

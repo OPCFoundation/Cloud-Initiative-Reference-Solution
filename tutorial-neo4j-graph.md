@@ -225,6 +225,14 @@ MATCH path = (:ThingModel {name: 'Equipment'})--(:ThingModel)
 RETURN path
 ```
 
+**The entire ISA-95 graph.** All 181 Thing Models and the 967 relationships
+between them:
+
+```cypher
+MATCH path = (:ThingModel)-->(:ThingModel)
+RETURN path
+```
+
 **Does the published data match the model?** The table compares the data type in
 the message with the one in the nodeset:
 

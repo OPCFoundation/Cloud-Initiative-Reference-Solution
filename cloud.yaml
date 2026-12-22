@@ -4755,7 +4755,7 @@ metadata:
   name: ua-dataprocessor
   namespace: cloud
 spec:
-  replicas: 1
+  replicas: 0
   selector:
     matchLabels:
       app: ua-dataprocessor
@@ -4805,8 +4805,8 @@ spec:
             - name: UA_CLOUD_LIBRARY_PASSWORD
               value: "${IOT_PASSWORD}"
             # --- WattTime (optional) ---
-            # Without credentials the carbon-intensity lookup simply returns no
-            # data and the PCF calculation is skipped; the pod stays healthy.
+            # Without credentials an average carbon intensity is used instead, and
+            # the PCF is still calculated and published.
             # Sign up at https://watttime.org and add your credentials here to
             # enable real grid carbon intensity for the production line location.
             # - name: WATTTIME_USER
