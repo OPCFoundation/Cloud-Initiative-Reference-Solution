@@ -249,6 +249,38 @@ data:
         tags = { datasetWriterId = ["*"] }
 
     ###########################################################################
+    # UA-METADATA messages, second consumer: the Neo4j graph
+    #
+    # The input above flattens each message to Fields[0] for InfluxDB. The graph
+    # needs the complete message, so this input passes the payload on unparsed
+    # and opcua_graph.star turns it into a Neo4j request.
+    #
+    # It is a separate input with its own client_id on purpose. mqtt_consumer
+    # only acknowledges a message once EVERY output has written it, so sharing
+    # the input would let a stopped Neo4j hold back the InfluxDB metadata.
+    ###########################################################################
+    [[inputs.mqtt_consumer]]
+      servers = ["ssl://mosquitto.cloud.svc.cluster.local:8883"]
+      topics  = ["metadata"]
+      qos     = 1
+      client_id = "telegraf-mqtt-metadata-graph"
+      username = "${IOT_USERNAME}"
+      password = "${IOT_PASSWORD}"
+      insecure_skip_verify = true
+      connection_timeout = "30s"
+      # See the note on the data input above.
+      persistent_session = true
+
+      name_override = "opcua_metadata_graph"
+      data_format = "value"
+      data_type = "string"
+
+    [[processors.starlark]]
+      namepass = ["opcua_metadata_graph"]
+      order = 2
+      script = "/etc/telegraf/opcua_graph.star"
+
+    ###########################################################################
     # Output â†’ InfluxDB v2
     ###########################################################################
     [[outputs.influxdb_v2]]
@@ -256,7 +288,262 @@ data:
       token = "$INFLUX_TOKEN"
       organization = "iot"
       bucket = "mqtt"
+      # Raw messages for the graph; they have no place in the time series.
+      namedrop = ["opcua_metadata_graph"]
+
+    ###########################################################################
+    # Output -> Neo4j (Query API)
+    ###########################################################################
+    [[outputs.http]]
+      namepass = ["opcua_metadata_graph"]
+      url = "http://neo4j.cloud.svc.cluster.local:7474/db/neo4j/query/v2"
+      method = "POST"
+      username = "neo4j"
+      password = "$NEO4J_PASSWORD"
+      timeout = "30s"
+      # One request per message, and give up on a message Neo4j calls invalid.
+      # Otherwise a single malformed message would be retried forever and block
+      # everything queued behind it. While Neo4j is down, messages are kept.
+      use_batch_format = false
+      non_retryable_statuscodes = [400, 413, 422]
+      data_format = "template"
+      template = '{{ .Field "request" }}'
+
+      [outputs.http.headers]
+        Content-Type = "application/json"
+        Accept = "application/json"
+
+  opcua_graph.star: |
+    # Turns one OPC UA PubSub metadata message into one Neo4j Query API request.
+    #
+    # Nodes are MERGEd on natural keys, so re-sent metadata updates the graph
+    # instead of growing it, and it does not matter whether the neo4j-seed Job ran
+    # before or after the first message: whoever comes first creates the node.
+    load("json.star", "json")
+    load("logging.star", "log")
+
+    UA_BASE = "http://opcfoundation.org/UA/"
+    ISA95 = "dtmi:digitaltwins:isa95:"
+
+    # ApplicationUris such as urn:assembly.line1.building1.munich.contoso are the
+    # ISA-95 path, most specific part first (the i3X server reads them the same way).
+    # Each level: node label, relationship from the level above, equipmentLevel. The
+    # labels and relationships are the ones the ISA-95 Thing Models define.
+    LEVELS = [
+        ("Enterprise", "", "Enterprise"),
+        ("Site", "site", "Site"),
+        ("Area", "area", "Area"),
+        ("ProductionLine", "workCenter", "ProductionLine"),
+        ("WorkCell", "workUnit", "WorkCell"),
+    ]
+
+    # Assets behind a gateway (UA Edge Translator) publish under the gateway's
+    # ApplicationUri, which says nothing about their location. Place them here by
+    # namespace URI, most general level first.
+    ASSET_PATHS = {
+        "http://opcfoundation.org/UA/modbus-simulator/": ["contoso", "munich", "building1", "line1", "modbus-simulator"],
+    }
+
+    # OPC UA object type that the equipment publishing from a namespace implements.
+    EQUIPMENT_TYPES = {
+        "http://opcfoundation.org/UA/Station/": {"name": "StationType", "nodeId": "nsu=http://opcfoundation.org/UA/Station/;i=257"},
+    }
+
+    BUILT_IN_TYPES = {
+        "i=1": "Boolean", "i=2": "SByte", "i=3": "Byte", "i=4": "Int16", "i=5": "UInt16",
+        "i=6": "Int32", "i=7": "UInt32", "i=8": "Int64", "i=9": "UInt64", "i=10": "Float",
+        "i=11": "Double", "i=12": "String", "i=13": "DateTime", "i=14": "Guid",
+        "i=15": "ByteString", "i=16": "XmlElement", "i=17": "NodeId", "i=18": "ExpandedNodeId",
+        "i=19": "StatusCode", "i=20": "QualifiedName", "i=21": "LocalizedText",
+        "i=22": "Structure", "i=24": "BaseDataType", "i=26": "Number", "i=27": "Integer",
+        "i=28": "UInteger", "i=29": "Enumeration", "i=884": "Range", "i=887": "EUInformation",
+    }
+
+    STATEMENT = """
+    MERGE (pub:Publisher {id: $publisher}) SET pub.name = $publisher
+    MERGE (model:InformationModel {modelUri: $namespaceUri})
+      ON CREATE SET model.name = $namespaceName
+    MERGE (server:UAServer {applicationUri: $applicationUri})
+      SET server.name = $serverName, server.lastSeen = datetime($timestamp)
+    MERGE (server)-[:USES_MODEL]->(model)
+    MERGE (node:UANode {nodeId: $nodeId})
+      ON CREATE SET node.name = $nodeName, node.dataType = $nodeDataType, node.source = 'metadata'
+    MERGE (node)-[:IN_NAMESPACE]->(model)
+    MERGE (writer:DataSetWriter {id: $writerKey})
+      SET writer.name = $nodeName, writer.dataSetWriterId = $dataSetWriterId,
+          writer.dataSetName = $dataSetName, writer.majorVersion = $majorVersion,
+          writer.minorVersion = $minorVersion, writer.lastSeen = datetime($timestamp)
+    MERGE (pub)-[:PUBLISHES]->(writer)
+    MERGE (writer)-[:FROM_SERVER]->(server)
+    MERGE (writer)-[:DESCRIBES]->(node)
+    WITH writer, server
+    CALL (writer) {
+      MATCH (writer)-[:HAS_FIELD]->(old:DataSetField)
+      WHERE NOT old.id IN [f IN $fields | f.id]
+      OPTIONAL MATCH (oldProperty:EquipmentProperty)-[:SOURCED_FROM]->(old)
+      DETACH DELETE oldProperty, old
+    }
+    CALL (writer) {
+      UNWIND $fields AS f
+      MERGE (field:DataSetField {id: f.id}) SET field += f
+      MERGE (writer)-[:HAS_FIELD]->(field)
+    }
+    CALL () {
+      UNWIND $scopes AS s
+      MERGE (scope:HierarchyScope {id: s.id})
+        SET scope.name = s.name, scope.equipmentLevel = s.level, scope:$(s.label)
+      MERGE (scopeModel:ThingModel {id: s.model})
+      MERGE (scope)-[:INSTANCE_OF]->(scopeModel)
+      WITH s, scope WHERE s.parent IS NOT NULL
+      MATCH (parent:HierarchyScope {id: s.parent})
+      MERGE (parent)-[:$(s.rel)]->(scope)
+    }
+    CALL (server) {
+      UNWIND $equipment AS e
+      MATCH (scope:HierarchyScope {id: e.id})
+      MERGE (equipment:Equipment {id: e.id})
+        SET equipment.name = e.name, equipment.equipmentLevel = e.level
+      MERGE (equipment)-[:hierarchyScopeRel]->(scope)
+      MERGE (equipmentModel:ThingModel {id: e.model})
+      MERGE (equipment)-[:INSTANCE_OF]->(equipmentModel)
+      FOREACH (_ IN CASE WHEN e.ownServer THEN [1] ELSE [] END |
+        MERGE (server)-[:REPRESENTS]->(equipment))
+      FOREACH (t IN e.types |
+        MERGE (class:EquipmentClass {id: t.nodeId}) SET class.name = t.name
+        MERGE (classModel:ThingModel {id: e.classModel})
+        MERGE (class)-[:INSTANCE_OF]->(classModel)
+        MERGE (type:UANode {nodeId: t.nodeId})
+          ON CREATE SET type.name = t.name, type.source = 'metadata'
+        MERGE (class)-[:MAPS_TO]->(type)
+        MERGE (equipment)-[:definedBy]->(class))
+      WITH e, equipment
+      MERGE (propertyModel:ThingModel {id: e.propertyModel})
+      WITH equipment, propertyModel
+      UNWIND $fields AS f
+      MATCH (field:DataSetField {id: f.id})
+      MERGE (property:EquipmentProperty {id: f.id}) SET property.name = f.name
+      MERGE (equipment)-[:hasValuesOf]->(property)
+      MERGE (property)-[:SOURCED_FROM]->(field)
+      MERGE (property)-[:INSTANCE_OF]->(propertyModel)
+    }
+    """
+
+    # The JSON encoding may leave out members that have their default value and may
+    # write NodeIds and LocalizedTexts either as strings or as objects.
+    def text(value, member):
+        if type(value) == "dict":
+            value = value.get(member)
+        return "" if value == None else str(value)
+
+    def data_type(value):
+        node_id = text(value, "Id")
+        if node_id.isdigit():
+            node_id = "i=" + node_id
+        return BUILT_IN_TYPES.get(node_id, node_id)
+
+    def hierarchy(path):
+        scopes = []
+        for i in range(len(path)):
+            label, rel, level = LEVELS[i]
+            scopes.append({
+                "id": "/".join(path[:i + 1]),
+                "parent": "/".join(path[:i]) if i > 0 else None,
+                "rel": rel,
+                "label": label,
+                "level": level,
+                "name": path[i],
+                "model": ISA95 + label + ";1",
+            })
+        return scopes
+
+    def apply(metric):
+        message = json.decode(metric.fields.get("value", ""), None)
+        # The topic also carries ua-status and ua-connection messages.
+        if type(message) != "dict" or message.get("MessageType") != "ua-metadata":
+            return None
+        meta = message.get("MetaData")
+        if type(meta) != "dict" or not meta.get("Name") or message.get("DataSetWriterId") == None:
+            log.warn("ignoring ua-metadata message without MetaData.Name or DataSetWriterId")
+            return None
+
+        # MetaData.Name is "<ApplicationUri>;<ExpandedNodeId>".
+        data_set_name = meta["Name"]
+        application_uri, _, node_id = data_set_name.partition(";")
+        if not node_id:
+            node_id = data_set_name
+        namespace_uri, identifier = UA_BASE, node_id
+        if node_id.startswith("nsu="):
+            namespace_uri, _, identifier = node_id[4:].partition(";")
+
+        publisher = str(message.get("PublisherId") or "unknown")
+        writer_key = publisher + "|" + data_set_name
+        fields = []
+        for f in meta.get("Fields") or []:
+            name = text(f.get("Name"), "Text") or identifier
+            fields.append({
+                "id": writer_key + "|" + name,
+                "name": name,
+                "description": text(f.get("Description"), "Text"),
+                "dataType": data_type(f.get("DataType")),
+                "builtInType": f.get("BuiltInType", 0),
+                "valueRank": f.get("ValueRank", 0),
+            })
+        # An event has one field per selected event property, so only a single field
+        # can lend its name and data type to the node.
+        single = len(fields) == 1
+
+        server_name = application_uri.removeprefix("urn:")
+        path, own_server = ASSET_PATHS.get(namespace_uri), False
+        if path == None and application_uri.startswith("urn:"):
+            parts = [p for p in server_name.split(".") if p]
+            # A single name (e.g. urn:UACloudPublisher) is not an ISA-95 path.
+            if len(parts) > 1:
+                surplus = max(len(parts) - len(LEVELS), 0)
+                path = [".".join(parts[:surplus + 1])] + parts[surplus + 1:]
+                path = list(reversed(path))
+                own_server = True
+        scopes = hierarchy(path or [])
+        equipment = []
+        if scopes:
+            equipment_type = EQUIPMENT_TYPES.get(namespace_uri)
+            equipment.append({
+                "id": scopes[-1]["id"],
+                "name": scopes[-1]["name"],
+                "level": scopes[-1]["level"],
+                "ownServer": own_server,
+                "types": [equipment_type] if equipment_type else [],
+                "model": ISA95 + "Equipment;1",
+                "classModel": ISA95 + "EquipmentClass;1",
+                "propertyModel": ISA95 + "EquipmentProperty;1",
+            })
+
+        version = meta.get("ConfigurationVersion") or {}
+        metric.fields.clear()
+        metric.fields["request"] = json.encode({
+            "statement": STATEMENT,
+            "parameters": {
+                "publisher": publisher,
+                "dataSetWriterId": message["DataSetWriterId"],
+                "writerKey": writer_key,
+                "dataSetName": data_set_name,
+                "timestamp": message.get("Timestamp"),
+                "majorVersion": version.get("MajorVersion", 0),
+                "minorVersion": version.get("MinorVersion", 0),
+                "applicationUri": application_uri,
+                "serverName": server_name,
+                "namespaceUri": namespace_uri,
+                "namespaceName": namespace_uri.rstrip("/").split("/")[-1],
+                "nodeId": node_id,
+                "nodeName": fields[0]["name"] if single else identifier,
+                "nodeDataType": fields[0]["dataType"] if single else None,
+                "fields": fields,
+                "scopes": scopes,
+                "equipment": equipment,
+            },
+        })
+        return metric
 ---
+
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -701,6 +988,995 @@ spec:
       port: 8086
       targetPort: 8086
 ---
+# ---------------------------------------------------------------------------
+# Neo4j: the OPC UA metadata as a graph
+#
+# InfluxDB answers "what was the value of X at time T". Neo4j answers "what is
+# X, where is it installed and what does it belong to". It holds three layers:
+#
+#   1. The OPC UA metadata messages, written continuously by Telegraf.
+#   2. The Station OPC UA information model (NodeSet2), loaded by neo4j-seed.
+#   3. The ISA-95 models as W3C WoT Thing Models, loaded by neo4j-seed.
+#
+# Layer 1 is linked to layer 2 through the NodeId and to layer 3 through the
+# ISA-95 path in the ApplicationUri. See tutorial-neo4j-graph.md.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: neo4j-auth
+  namespace: cloud
+type: Opaque
+stringData:
+  # The Community edition insists on "neo4j" as the name of the initial user, so
+  # IOT_USERNAME cannot be used here. The password needs at least 8 characters.
+  # NEO4J_AUTH only takes effect when the database is first created.
+  NEO4J_AUTH: "neo4j/${IOT_PASSWORD}"
+  NEO4J_PASSWORD: "${IOT_PASSWORD}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neo4j
+  namespace: cloud
+spec:
+  replicas: 1
+  # Single-writer database on a hostPath: see the note on the influxdb Deployment.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: neo4j
+  template:
+    metadata:
+      labels:
+        app: neo4j
+    spec:
+      # REQUIRED. For a Service called "neo4j" Kubernetes injects variables such
+      # as NEO4J_PORT and NEO4J_SERVICE_HOST. The image turns every NEO4J_*
+      # variable into a configuration setting, does not know these and refuses to
+      # start with "Unrecognized setting".
+      enableServiceLinks: false
+      # Let the database write a checkpoint before it is killed.
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: neo4j
+          image: neo4j:5.26.35-community
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 7474
+              name: http
+            - containerPort: 7687
+              name: bolt
+          env:
+            - name: NEO4J_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: neo4j-auth
+                  key: NEO4J_AUTH
+            # By default Neo4j sizes itself for a machine it has to itself. The
+            # graph is small, so keep it small enough for a Raspberry Pi.
+            - name: NEO4J_server_memory_heap_initial__size
+              value: "512m"
+            - name: NEO4J_server_memory_heap_max__size
+              value: "512m"
+            - name: NEO4J_server_memory_pagecache_size
+              value: "128m"
+            # Transaction logs may take up 2 GB by default.
+            - name: NEO4J_db_tx__log_rotation_size
+              value: "32m"
+            - name: NEO4J_db_tx__log_rotation_retention__policy
+              value: "128M size"
+            - name: NEO4J_dbms_usage__report_enabled
+              value: "false"
+            - name: NEO4J_client_allow__telemetry
+              value: "false"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "768Mi"
+            limits:
+              memory: "1536Mi"
+          # The first start on a Raspberry Pi takes a while.
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+      volumes:
+        - name: data
+          hostPath:
+            path: "/neo4j"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neo4j
+  namespace: cloud
+spec:
+  type: LoadBalancer
+  selector:
+    app: neo4j
+  ports:
+    # Neo4j Browser. The page runs in the user's web browser and opens its own
+    # Bolt connection from there, so BOTH ports must be reachable by the user.
+    - name: http
+      port: 7474
+      targetPort: 7474
+    - name: bolt
+      port: 7687
+      targetPort: 7687
+---
+# The models neo4j-seed loads. They are embedded so that seeding works offline.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: neo4j-seed-models
+  namespace: cloud
+data:
+  Station.NodeSet2.xml: |
+    <?xml version="1.0" encoding="utf-8"?>
+    <UANodeSet xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://opcfoundation.org/UA/2011/03/UANodeSet.xsd">
+      <NamespaceUris>
+        <Uri>http://opcfoundation.org/UA/Station/</Uri>
+      </NamespaceUris>
+      <Models>
+        <Model ModelUri="http://opcfoundation.org/UA/Station/" Version="1.0"  PublicationDate="2017-04-20T00:00:00Z">
+          <RequiredModel ModelUri="http://opcfoundation.org/UA/" Version="1.04" PublicationDate="2018-02-09T00:00:00Z" />
+        </Model>
+      </Models>
+      <Aliases>
+        <Alias Alias="Boolean">i=1</Alias>
+        <Alias Alias="SByte">i=2</Alias>
+        <Alias Alias="Byte">i=3</Alias>
+        <Alias Alias="Int16">i=4</Alias>
+        <Alias Alias="UInt16">i=5</Alias>
+        <Alias Alias="Int32">i=6</Alias>
+        <Alias Alias="UInt32">i=7</Alias>
+        <Alias Alias="Int64">i=8</Alias>
+        <Alias Alias="UInt64">i=9</Alias>
+        <Alias Alias="Float">i=10</Alias>
+        <Alias Alias="Double">i=11</Alias>
+        <Alias Alias="DateTime">i=13</Alias>
+        <Alias Alias="String">i=12</Alias>
+        <Alias Alias="ByteString">i=15</Alias>
+        <Alias Alias="Guid">i=14</Alias>
+        <Alias Alias="XmlElement">i=16</Alias>
+        <Alias Alias="NodeId">i=17</Alias>
+        <Alias Alias="ExpandedNodeId">i=18</Alias>
+        <Alias Alias="QualifiedName">i=20</Alias>
+        <Alias Alias="LocalizedText">i=21</Alias>
+        <Alias Alias="StatusCode">i=19</Alias>
+        <Alias Alias="Structure">i=22</Alias>
+        <Alias Alias="Number">i=26</Alias>
+        <Alias Alias="Integer">i=27</Alias>
+        <Alias Alias="UInteger">i=28</Alias>
+        <Alias Alias="HasComponent">i=47</Alias>
+        <Alias Alias="HasProperty">i=46</Alias>
+        <Alias Alias="Organizes">i=35</Alias>
+        <Alias Alias="HasEventSource">i=36</Alias>
+        <Alias Alias="HasNotifier">i=48</Alias>
+        <Alias Alias="HasSubtype">i=45</Alias>
+        <Alias Alias="HasTypeDefinition">i=40</Alias>
+        <Alias Alias="HasModellingRule">i=37</Alias>
+        <Alias Alias="HasEncoding">i=38</Alias>
+        <Alias Alias="HasDescription">i=39</Alias>
+      </Aliases>
+      <UAObjectType NodeId="ns=1;i=1" BrowseName="1:StationProductType">
+        <DisplayName>StationProductType</DisplayName>
+        <Description>Product parameter</Description>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=2</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=8</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=14</Reference>
+          <Reference ReferenceType="HasSubtype" IsForward="false">i=58</Reference>
+        </References>
+      </UAObjectType>
+      <UAVariable NodeId="ns=1;i=2" BrowseName="1:ProductSerialNumber" ParentNodeId="ns=1;i=1" DataType="UInt64">
+        <DisplayName>ProductSerialNumber</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=1</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=8" BrowseName="1:NumberOfManufacturedProducts" ParentNodeId="ns=1;i=1" DataType="UInt64">
+        <DisplayName>NumberOfManufacturedProducts</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=1</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=14" BrowseName="1:NumberOfDiscardedProducts" ParentNodeId="ns=1;i=1" DataType="UInt64">
+        <DisplayName>NumberOfDiscardedProducts</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=1</Reference>
+        </References>
+      </UAVariable>
+      <UAObjectType NodeId="ns=1;i=20" BrowseName="1:TelemetryType">
+        <DisplayName>TelemetryType</DisplayName>
+        <Description>Base telemetry data</Description>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=21</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=22</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=359</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=29</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=428</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=35</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=41</Reference>
+          <Reference ReferenceType="HasSubtype" IsForward="false">i=58</Reference>
+        </References>
+      </UAObjectType>
+      <UAVariable NodeId="ns=1;i=21" BrowseName="1:OverallRunningTime" ParentNodeId="ns=1;i=20" DataType="UInt64">
+        <DisplayName>OverallRunningTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=20</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=22" BrowseName="1:FaultyTime" ParentNodeId="ns=1;i=20" DataType="UInt64">
+        <DisplayName>FaultyTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=20</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=359" BrowseName="1:Status" ParentNodeId="ns=1;i=20" DataType="Integer">
+        <DisplayName>Status</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=20</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=29" BrowseName="1:EnergyConsumption" ParentNodeId="ns=1;i=20" DataType="Double">
+        <DisplayName>EnergyConsumption</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=20</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=428" BrowseName="1:Pressure" ParentNodeId="ns=1;i=20" DataType="Double">
+        <DisplayName>Pressure</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=20</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=35" BrowseName="1:IdealCycleTime" ParentNodeId="ns=1;i=20" DataType="UInt64" AccessLevel="3">
+        <DisplayName>IdealCycleTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=20</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=41" BrowseName="1:ActualCycleTime" ParentNodeId="ns=1;i=20" DataType="UInt64">
+        <DisplayName>ActualCycleTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=20</Reference>
+        </References>
+      </UAVariable>
+      <UAObjectType NodeId="ns=1;i=49" BrowseName="1:StationCommandsType">
+        <DisplayName>StationCommandsType</DisplayName>
+        <Description>Station Commands</Description>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=51</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=50</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=431</Reference>
+          <Reference ReferenceType="HasSubtype" IsForward="false">i=58</Reference>
+        </References>
+      </UAObjectType>
+      <UAMethod NodeId="ns=1;i=51" BrowseName="1:Execute" ParentNodeId="ns=1;i=49">
+        <DisplayName>Execute</DisplayName>
+        <References>
+          <Reference ReferenceType="HasProperty">ns=1;i=52</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=49</Reference>
+        </References>
+      </UAMethod>
+      <UAVariable NodeId="ns=1;i=52" BrowseName="InputArguments" ParentNodeId="ns=1;i=51" DataType="i=296" ValueRank="1">
+        <DisplayName>InputArguments</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=68</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasProperty" IsForward="false">ns=1;i=51</Reference>
+        </References>
+        <Value>
+          <ListOfExtensionObject xmlns="http://opcfoundation.org/UA/2008/02/Types.xsd">
+            <ExtensionObject>
+              <TypeId>
+                <Identifier>i=297</Identifier>
+              </TypeId>
+              <Body>
+                <Argument>
+                  <Name>SerialNumber</Name>
+                  <DataType>
+                    <Identifier>i=9</Identifier>
+                  </DataType>
+                  <ValueRank>-1</ValueRank>
+                  <ArrayDimensions />
+                  <Description>
+                    <Locale>
+                    </Locale>
+                    <Text>The serial number of the part to be manufactured</Text>
+                  </Description>
+                </Argument>
+              </Body>
+            </ExtensionObject>
+          </ListOfExtensionObject>
+        </Value>
+      </UAVariable>
+      <UAMethod NodeId="ns=1;i=50" BrowseName="1:Reset" ParentNodeId="ns=1;i=49">
+        <DisplayName>Reset</DisplayName>
+        <References>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=49</Reference>
+        </References>
+      </UAMethod>
+      <UAMethod NodeId="ns=1;i=431" BrowseName="1:OpenPressureReleaseValve" ParentNodeId="ns=1;i=49">
+        <DisplayName>OpenPressureReleaseValve</DisplayName>
+        <References>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=49</Reference>
+        </References>
+      </UAMethod>
+      <UAObjectType NodeId="ns=1;i=257" BrowseName="1:StationType">
+        <DisplayName>StationType</DisplayName>
+        <Description>Station</Description>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=258</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=277</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=304</Reference>
+          <Reference ReferenceType="HasSubtype" IsForward="false">i=58</Reference>
+        </References>
+      </UAObjectType>
+      <UAObject NodeId="ns=1;i=258" BrowseName="1:StationProduct" ParentNodeId="ns=1;i=257" EventNotifier="1">
+        <DisplayName>StationProduct</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=259</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=265</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=271</Reference>
+          <Reference ReferenceType="HasTypeDefinition">ns=1;i=1</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=257</Reference>
+        </References>
+      </UAObject>
+      <UAVariable NodeId="ns=1;i=259" BrowseName="1:ProductSerialNumber" ParentNodeId="ns=1;i=258" DataType="UInt64">
+        <DisplayName>ProductSerialNumber</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=258</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=265" BrowseName="1:NumberOfManufacturedProducts" ParentNodeId="ns=1;i=258" DataType="UInt64">
+        <DisplayName>NumberOfManufacturedProducts</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=258</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=271" BrowseName="1:NumberOfDiscardedProducts" ParentNodeId="ns=1;i=258" DataType="UInt64">
+        <DisplayName>NumberOfDiscardedProducts</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=258</Reference>
+        </References>
+      </UAVariable>
+      <UAObject NodeId="ns=1;i=277" BrowseName="1:StationTelemetry" ParentNodeId="ns=1;i=257" EventNotifier="1">
+        <DisplayName>StationTelemetry</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=278</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=279</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=365</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=286</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=432</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=292</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=298</Reference>
+          <Reference ReferenceType="HasTypeDefinition">ns=1;i=20</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=257</Reference>
+        </References>
+      </UAObject>
+      <UAVariable NodeId="ns=1;i=278" BrowseName="1:OverallRunningTime" ParentNodeId="ns=1;i=277" DataType="UInt64">
+        <DisplayName>OverallRunningTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=277</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=279" BrowseName="1:FaultyTime" ParentNodeId="ns=1;i=277" DataType="UInt64">
+        <DisplayName>FaultyTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=277</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=365" BrowseName="1:Status" ParentNodeId="ns=1;i=277" DataType="Integer">
+        <DisplayName>Status</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=277</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=286" BrowseName="1:EnergyConsumption" ParentNodeId="ns=1;i=277" DataType="Double">
+        <DisplayName>EnergyConsumption</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=277</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=432" BrowseName="1:Pressure" ParentNodeId="ns=1;i=277" DataType="Double">
+        <DisplayName>Pressure</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=277</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=292" BrowseName="1:IdealCycleTime" ParentNodeId="ns=1;i=277" DataType="UInt64" AccessLevel="3">
+        <DisplayName>IdealCycleTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=277</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=298" BrowseName="1:ActualCycleTime" ParentNodeId="ns=1;i=277" DataType="UInt64">
+        <DisplayName>ActualCycleTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=277</Reference>
+        </References>
+      </UAVariable>
+      <UAObject NodeId="ns=1;i=304" BrowseName="1:StationCommands" ParentNodeId="ns=1;i=257" EventNotifier="1">
+        <DisplayName>StationCommands</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=306</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=305</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=433</Reference>
+          <Reference ReferenceType="HasTypeDefinition">ns=1;i=49</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=257</Reference>
+        </References>
+      </UAObject>
+      <UAMethod NodeId="ns=1;i=306" BrowseName="1:Execute" ParentNodeId="ns=1;i=304" MethodDeclarationId="ns=1;i=51">
+        <DisplayName>Execute</DisplayName>
+        <References>
+          <Reference ReferenceType="HasProperty">ns=1;i=307</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=304</Reference>
+        </References>
+      </UAMethod>
+      <UAVariable NodeId="ns=1;i=307" BrowseName="InputArguments" ParentNodeId="ns=1;i=306" DataType="i=296" ValueRank="1">
+        <DisplayName>InputArguments</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=68</Reference>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasProperty" IsForward="false">ns=1;i=306</Reference>
+        </References>
+        <Value>
+          <ListOfExtensionObject xmlns="http://opcfoundation.org/UA/2008/02/Types.xsd">
+            <ExtensionObject>
+              <TypeId>
+                <Identifier>i=297</Identifier>
+              </TypeId>
+              <Body>
+                <Argument>
+                  <Name>SerialNumber</Name>
+                  <DataType>
+                    <Identifier>i=9</Identifier>
+                  </DataType>
+                  <ValueRank>-1</ValueRank>
+                  <ArrayDimensions />
+                  <Description>
+                    <Locale>
+                    </Locale>
+                    <Text>The serial number of the part to be manufactured</Text>
+                  </Description>
+                </Argument>
+              </Body>
+            </ExtensionObject>
+          </ListOfExtensionObject>
+        </Value>
+      </UAVariable>
+      <UAMethod NodeId="ns=1;i=305" BrowseName="1:Reset" ParentNodeId="ns=1;i=304" MethodDeclarationId="ns=1;i=50">
+        <DisplayName>Reset</DisplayName>
+        <References>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=304</Reference>
+        </References>
+      </UAMethod>
+      <UAMethod NodeId="ns=1;i=433" BrowseName="1:OpenPressureReleaseValve" ParentNodeId="ns=1;i=304" MethodDeclarationId="ns=1;i=431">
+        <DisplayName>OpenPressureReleaseValve</DisplayName>
+        <References>
+          <Reference ReferenceType="HasModellingRule">i=78</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=304</Reference>
+        </References>
+      </UAMethod>
+      <UAObject NodeId="ns=1;i=377" BrowseName="1:StationInstance" EventNotifier="1">
+        <DisplayName>StationInstance</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=378</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=397</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=424</Reference>
+          <Reference ReferenceType="Organizes" IsForward="false">i=85</Reference>
+          <Reference ReferenceType="HasTypeDefinition">ns=1;i=257</Reference>
+        </References>
+      </UAObject>
+      <UAObject NodeId="ns=1;i=378" BrowseName="1:StationProduct" ParentNodeId="ns=1;i=377" EventNotifier="1">
+        <DisplayName>StationProduct</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=379</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=385</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=391</Reference>
+          <Reference ReferenceType="HasTypeDefinition">ns=1;i=1</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=377</Reference>
+        </References>
+      </UAObject>
+      <UAVariable NodeId="ns=1;i=379" BrowseName="1:ProductSerialNumber" ParentNodeId="ns=1;i=378" DataType="UInt64">
+        <DisplayName>ProductSerialNumber</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=378</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=385" BrowseName="1:NumberOfManufacturedProducts" ParentNodeId="ns=1;i=378" DataType="UInt64">
+        <DisplayName>NumberOfManufacturedProducts</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=378</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=391" BrowseName="1:NumberOfDiscardedProducts" ParentNodeId="ns=1;i=378" DataType="UInt64">
+        <DisplayName>NumberOfDiscardedProducts</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=378</Reference>
+        </References>
+      </UAVariable>
+      <UAObject NodeId="ns=1;i=397" BrowseName="1:StationTelemetry" ParentNodeId="ns=1;i=377" EventNotifier="1">
+        <DisplayName>StationTelemetry</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=398</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=399</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=400</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=406</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=434</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=412</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=418</Reference>
+          <Reference ReferenceType="HasTypeDefinition">ns=1;i=20</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=377</Reference>
+        </References>
+      </UAObject>
+      <UAVariable NodeId="ns=1;i=398" BrowseName="1:OverallRunningTime" ParentNodeId="ns=1;i=397" DataType="UInt64">
+        <DisplayName>OverallRunningTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=397</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=399" BrowseName="1:FaultyTime" ParentNodeId="ns=1;i=397" DataType="UInt64">
+        <DisplayName>FaultyTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=397</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=400" BrowseName="1:Status" ParentNodeId="ns=1;i=397" DataType="Integer">
+        <DisplayName>Status</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=397</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=406" BrowseName="1:EnergyConsumption" ParentNodeId="ns=1;i=397" DataType="Double">
+        <DisplayName>EnergyConsumption</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=397</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=434" BrowseName="1:Pressure" ParentNodeId="ns=1;i=397" DataType="Double">
+        <DisplayName>Pressure</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=397</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=412" BrowseName="1:IdealCycleTime" ParentNodeId="ns=1;i=397" DataType="UInt64" AccessLevel="3">
+        <DisplayName>IdealCycleTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=397</Reference>
+        </References>
+      </UAVariable>
+      <UAVariable NodeId="ns=1;i=418" BrowseName="1:ActualCycleTime" ParentNodeId="ns=1;i=397" DataType="UInt64">
+        <DisplayName>ActualCycleTime</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=63</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=397</Reference>
+        </References>
+      </UAVariable>
+      <UAObject NodeId="ns=1;i=424" BrowseName="1:StationCommands" ParentNodeId="ns=1;i=377" EventNotifier="1">
+        <DisplayName>StationCommands</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent">ns=1;i=426</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=425</Reference>
+          <Reference ReferenceType="HasComponent">ns=1;i=435</Reference>
+          <Reference ReferenceType="HasTypeDefinition">ns=1;i=49</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=377</Reference>
+        </References>
+      </UAObject>
+      <UAMethod NodeId="ns=1;i=426" BrowseName="1:Execute" ParentNodeId="ns=1;i=424" MethodDeclarationId="ns=1;i=51">
+        <DisplayName>Execute</DisplayName>
+        <References>
+          <Reference ReferenceType="HasProperty">ns=1;i=427</Reference>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=424</Reference>
+        </References>
+      </UAMethod>
+      <UAVariable NodeId="ns=1;i=427" BrowseName="InputArguments" ParentNodeId="ns=1;i=426" DataType="i=296" ValueRank="1">
+        <DisplayName>InputArguments</DisplayName>
+        <References>
+          <Reference ReferenceType="HasTypeDefinition">i=68</Reference>
+          <Reference ReferenceType="HasProperty" IsForward="false">ns=1;i=426</Reference>
+        </References>
+        <Value>
+          <ListOfExtensionObject xmlns="http://opcfoundation.org/UA/2008/02/Types.xsd">
+            <ExtensionObject>
+              <TypeId>
+                <Identifier>i=297</Identifier>
+              </TypeId>
+              <Body>
+                <Argument>
+                  <Name>SerialNumber</Name>
+                  <DataType>
+                    <Identifier>i=9</Identifier>
+                  </DataType>
+                  <ValueRank>-1</ValueRank>
+                  <ArrayDimensions />
+                  <Description>
+                    <Locale>
+                    </Locale>
+                    <Text>The serial number of the part to be manufactured</Text>
+                  </Description>
+                </Argument>
+              </Body>
+            </ExtensionObject>
+          </ListOfExtensionObject>
+        </Value>
+      </UAVariable>
+      <UAMethod NodeId="ns=1;i=425" BrowseName="1:Reset" ParentNodeId="ns=1;i=424" MethodDeclarationId="ns=1;i=50">
+        <DisplayName>Reset</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=424</Reference>
+        </References>
+      </UAMethod>
+      <UAMethod NodeId="ns=1;i=435" BrowseName="1:OpenPressureReleaseValve" ParentNodeId="ns=1;i=424" MethodDeclarationId="ns=1;i=431">
+        <DisplayName>OpenPressureReleaseValve</DisplayName>
+        <References>
+          <Reference ReferenceType="HasComponent" IsForward="false">ns=1;i=424</Reference>
+        </References>
+      </UAMethod>
+    </UANodeSet>
+binaryData:
+  # All 180 ISA-95 WoT Thing Models as one gzip-compressed JSON object
+  # { "<file>": <Thing Model> }, content unmodified.
+  #   Source:  https://github.com/digitaltwinconsortium/ManufacturingOntologies
+  #            Ontologies/ISA95-WoT, commit 22005829d2e69bf9a697ccaa69d08e86a62ad72d
+  #   License: CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+  # tutorial-neo4j-graph.md shows how to read and how to regenerate it.
+  isa95-wot.json.gz: H4sIAAAAAAACA+y9W3PjyJUw+FcQFRtr+1uWSrxJZPnlU5eqp7Vb1VUuyeP1TPgBIiEJbhJgA2SpZYcj5nGfd5++vze/ZPPkPRMngQQIiqSE8USXiLyfzDx57uefbz6ky2WafLn9ezRbf07n0SJ/90OYR/TPk/Xy5O95mrx5/883/3OWJuvot/Wb928e1utV/v7du8fHx5PH4Uma3b8bnPan7x7T9bv1/N33/pvem/+5flpFpO56+f7mIU7uaX/wPZ6Tr/P1Mn4/j+/jdbhYP8ZJ/j7Ow+n4vRz5j9DHPMpnWbxaxzCDNxe3+ToLZ+vgllQKllAruEuzIFwsgqvri7fTMfuYk5breL2A0aE/o5CU/W8zsuIogYX8nK6DVZitg/QuWD/Imvk6TOZhNieVZ1kUriOY8uB0MHp72n/bP7/pj9+Ph+/H/ZPBeDCcTof/x2n//ekpqU2GiO/isuqj09OxrL6Ik1/yN+//859vHrLorgQsBOzvb8L7nEIlI6ugcM03t2JN8/V88T4JlxTipCL59Ntb2Ll89hAtw/f+az4JPoe/RHnw6ybKnsi+BVGYx1F2ElxHUSA2fp7O8pNlPMvSPL1bn5DO30XJ203+LvzHJove8RW8pUt495A+vl2npDR6S6f2r7/13qyydBVl6zjK4WhdXcJ/zd1mBzIP4oTOMk7IVi9DKORb//gQzx6CLPp1E2dRsEliMuMgnpNFki2Y0Zp5AGc2JF2ESXB1GYTrdRbfbtZRj7cOVcvHeP3Ax8pnZHICPNFvs4cwuY/m+hTgYEiAXsxmaTYHUK3TYHQyJv/rB2z61nxgMRc/X1+9YzA/OT09OR28JVdnAkeW3RdyxklXb/71r3/1sKv5E9mLMJs9PF3DJJ/9fprDI5f0hoDsQVTikBRAIKfq8SEiIHfCNbiLyZZrW5Gli+gt3Pd5ABu9ApCr/k+Cq3Uwj+7ihHTtt3O9IN/AxudBGOTxmlTO4BSEFJPgexP893/9f0F/Cv+wU2Ofxzgnx3ARfQ+T9UlQAQBoG+Z5OosBrZBu4N7NosBzvRpq+8kcxERsxpl0LOsjOS7ZKovJvfxAjg4ZOrh+ytfRMrgiJfcZW9x//z//b/AV0MXgfSDuJMEUwYW4SzkF3dvgYkUu9Xcy8cGIoJCngB/rKgTan/RPz/0RKKk+aIBAkXPL0ChFnBxL5Nq1oN+/RQuGRx7ilUCy8zhfLcKnnxmu/aBastLCZZg9xIu5fSJ+n/9BoCYCMHneyUGyKp68+VevcnHmoymfB4ILomSO4Vt5tBjiFSfqozxx5Lt9sXEMC3eN4FZ1Vsk9oEewgM96atRP0XeYIzbwghYVXv4EGRauC63ud3dIp2kSfbmjp4XAPodroq4AhbP4fE0Qg/Hhghxi48Nf0uyX4EMEzbUrqX8t1P5zEq/tuvSbXvNrls6iPCedLBZaZeOzXh/rYL6ZURh9IofL7MMocbSypmmXIEAwZqq+GQBdp1l4HwX/kRpTMj5j9a3JGJ/hWPu9mYC+Bu8+EzSUxeFC/vFhQRDxs7+gxugYlUveklUW5eQUyaN+n6WbFRkhhx9L3gF7+GJG51A6WHyJgtUmW6WE8hVv3TJMNneEdN4AnAJABZw+Un2Qh5GQivMNQan3vWAWrsLbeBGvn3oU25MW9L2Dpyp/AIr7lozCpknuG31O5cRmFLDBBTZV2XqRssfpH1GWwiO8TAlhYHYR5Sfa5n82yo7zuRtNyAs2Hvs+d7T6ef3XrnjGtMcuTmaLDTlzX+WTQJBi7YfvivcSqJeFHE7XMxjn1tbCA8gnYvZAMbl1knzewNIlX+UX5DQtbxfR/McsXTZYbQ5EG+shuGNduBZKeCt4eMw1AI34+EAeKLFERhYUgRIyEhEYtPrr5lv6ZK//Idxyt38KPTfa3jvR6gnWRpdeOApeyyyn3x6M0m8MC9dbIWU8HgokNbLIL/QPMvtM6xTwjiLTa3Df15ztDq5X0YziOzrkMvzt82axjleLeEaQ8Jv3fQ8gfSLczjV9Cq+jtZeoQF8ZCpZLpIL5XM3nMYeHzhKFt+lm3fQuf4vydJPNIvsu6zRtdS83EWGtyIVlWNyXNDaPkk6kFvktExJX23G5QQnXJ47cgrzGNm/pZn9lTxTyivGlNXXWl003XgOSYt3NTzACnqPAp5snEzIcuT4FtIUNl0ttglBBzE/0hhLmq4ennND6RVaA4s50uSJNknVu90UFOqIt+Um6S8jmE7iStQrpDjnZdN0GxblI75uOl5ArTUYh9HmYxeSb//h/KwGygbIwYGcWTvMCut4oxyEfAZnHWDizT8LnyXWvH0J6XGDtcQKXiayR4EBCFRL0QY7SnJGa9C1TLMSK8TEG5NdZmOQxOmBAqLMVIfmzJzXyJod+efeqa12usyKwjyiGJdTVXWQ8xzk99eSyrUntX1pjI8TLu192wnj/TVh+NYgsm1h30PT4W076MIh7VrgkNDBDHmUkfXkfglignZHJEGp7zc4VRWjfw8WGSs1kPZDs0lrk1EUzJR5QCHgZhfkmI23IusiDmouuswg4BoqX4cTIgVl1ijaltFgbhvXiZktkT8fKn/THw/HUnz8h1SeDLRkUF9W6S6lcwk5WCbG6pFqQzUqj1uLceWD5s0pJ/NokDgKAbUidiu7+Vgu7XUrOfW+oTU3BU1yiYTcgsgixs4wXYUZ4rhD0h6QkX8czdlHoA8WlJVS40lhQUl9OovrE8IlRepS4ZDie1EAlBO8MRs1RiXVKdIHHc3L/mMiLCQXWBg0GJCFTERqow804fjO4TTL/98EHoEtzdkRqiAoUpA5KXqABrFRooOqdPAu4cCFa/pmchyj7cveBSyMbnClCbUAfsEQh06xzrFJ+ZfPNihDJa1S2EtQD0QXXTHqCqJPKHL1URntlPNZyvSIdOXCtez253QpfFe/cfPiQxfF6iydD9qHEHfSRBR7k7TwmH3IGh1VK+NReQBjeQP9M3pmoB8zK+jE1CsjrvaIikjWBidkmTxfxvJYkqxNiMdOFTqLUSZQ6iZI/z7V3sZKDVvSULSFqX4eAqUj82RIirUalqKlWb0ctdELWcazc4uhsdD7yZxdHZ+Nxvw128RDETw7ep0IGhR1inZtsT4G8DFf5TVofEp9JO3LwcEBc3QlVt6Ev15EG42yKxiU9RLVoQI6AKVyRZ4PdtXU1nwmGm1WwXbLVMP19mpFrSR5xerccM6nJoF5GK3j2ktlTHdrymaWHNq0p1mqTcKKfeiScDrkiJUGhe8P6E+PQcxvcYIPcaB0GgMcjTcMppX9sywCTrZkeFGgQXl2z1KWSxDCRFrsGxSE+WnO7Eta96PTWxekJ4xBhMrJJ+GyN0ci3kDwI1mCX7GsLoGDbwkdRJsq0WS8gqJ58m8ff4/mG8pesODcnDy8eeQHZKy3eSdYFGAFsSyJ9Std7o4nI2KggmhnIEoJSmnvP1crDZbpJ1rr9Xi+IYjhxBJWQEriAQMg8RvH9A/1RKT5eEBjoNA35HbA53fKbRTBxkjBWAWTapM46JYsKft2EZILkJEBBYWJB+D2MFzCHXgA83myTUQxN9hk8J+CmwGe5NPNc5RiZQqZ2pGTJ+aR/NvS2T4fq5+dbSLHF2dq7+BoO04HJrQlsSgTW/04PX1NhNTu6foJqAE2phJqd9ucU5Nvw4Ij9h6f60Ljkb8LtUz2ZPeXflUBuK3jUFEMLeFxvbheV94dVegG36OL+PovuO1l9m7L6L0LhC9iGsfU2pHLmgyCKm4OKd0TOyCx0C7udsLKbd+qNTr3RqTcOS71h4Qp9ptfI7XdNlcr4rfoFVwngBjzmYLPp9jxwdv2K8HuknIGNMi3onJTwkmx7lFFhCWGZU4VVZd2eBkVyCoWGg76xa/440oMrxHDUvUnOSSwfw4IK730GNEdqPPHdDotTjiUjE81RmUNafBI0Dkd7MAKtWMO9VUCKKO/sgJLB9kuA7WZ8bT8o9I2xxf4AKWW4B4p9EwXayIHn0NbmW6IO/SlQog79q99i650jw018TTAkwbvzeUY1TX/rFJmdIvOVKjLhPQnXm9x8QugXe4rsM/ZOwXa7DC1PAsbIS9nk7VMQL1fMq1xiX3tSQGkJBlqb2aX2uaC0BNkYjA3CIjjizCZU68lSZsLEAUAC2rrEjJQxWyvk0DAZnI4z5Rd7T42xGEOdRuwkPZFd025P9BuZb4+qOfI8vk/YEdNfkZyGRgH14e/z6J7idR4rBf7+A5U1gq+2rEWFaCOO/Gn539PbAPSVmV1oyb65d7q2RLLB6mMRa9j8Mb/+/AoAZG8j2BqYICAI8x0kWJhsPKAObcRv+sdSuPKrCZc5Xq+59DsBum9BbhAhhTcRhWUgxoGjMANFT+FF3iToXP5sfjZnU5ANuOYBtCfwM9o0jMFnizQ3hv0gPpQM+ECwwG0UJVQVncziBZMqAxoneCFieDnfLKN5D/gAipzZlYB9uMNRghAn61fvT+IbpolQ8meEiNUo6WQD9pEaf/1bPn8/Tze31MhejgvhAL7cfWZadGwSIJpnIm5eB5uUVUd7z4QK6Fe1pm2VF3s37LCFqZ4WHXCGKkw5NPEotbr4GJLnRClICY56CL/LsEtc8ApnH7flMLsz6DKpgPiJq7SEHkuW6L302PMmy+bA8JKzIRpZ4kpMh3H83j2Tfn9Yw7tn0h9sp8w4BOMKW15fYVWhV6/t1+NvXvKcJhX01iK2FLpTi4eNRJlVhQXkxoYP24gi92QRUQv3M/XD3tC+piIxTw7F0nlETk641nXYVBVtv9eUT/N4E7SjlrN12/pqbhgH7Dc7VBVTYHZ8ZCir45yxt5qMuzBHIGig5Im9P/bp/e//+l+5rco2pssGEjP++4bQzBBCLrlfgO98tMTejFwom47ytTidTCf+j8XptD8cN38sXMq7z+E8+vOqUYgaQOrzCDC9X2QavsOd2ruZ2ptf8WcBipeqt9GRufBS8kaFU5POmJ3MjIqWCOsOCInyatmGirmY7iBNcKgFWJ+aCx0hFxhX6jA8NKjTeqerAoqfdqott++XB4HGgWNaunaq80513qnOO9V5pzrvVOd1VeeKcDlA7XmF8rzTnXe680533unOO935K9CdCwHFMarPBZvcadA7DXqnQd+ZBl2Ik16aEh0RL2Dfnl2x4hJ72M6BnBAwbF0lpSUobFNdYe2pRvT3CjR/BrcgZzQ57ZbRBtFvK0YnsDdUlDi0NTgdDeGHi19lTAMlYg9SyttgfRiB/LHujlRFMp0O+kN/hTpUn9RXkSBnDA1KtmOvL2xjVeB6slMiOxI5g2hdlvQh36kvGAKrfWpPUDhgWhT05r1pR+66cyWaSGeALcKd6qjxkjt5/IEKlz9IOYFDykwwr9ZCMjiNT0IndW5V6nz02RCcyRAseqmdjAhtEKz7SUJVSlH4BFgWGako2YeSh5WRl3eTrso3CnNSQs6cBBfJE17OiV49dKthturuNKqkgY85sdX4dDwcn3sntoLq55olauuk8J6SXJWTyO6EVyVnsSEN6IpavHNrKm576l6RIxVWOei0tFjbAOQQAl6XQMaXMeCYoiOVX7Adxnb7XjslbJf3audU3t58frywYakDUBm1pCgsoXMKc08kB4SWT1VKdolU7ty9YwcjULvwanLO9CVZrTh1Fq/9CLxjdyKakv87ndSQeU6nZ2ftUXr78CiqolBqPtxalMuX9zrVskKu/UxRkav+OlEJLqqK4uEqc6ayZ7JaKlnJ4GHCAo4W1HK0kVMxRoduSStmOp5gc+nirHZxVnceZ9WTnDkkSsabiMHFVLh4qOzdZy5oqF0m760eHUH7I+cmF/v3xLaXR121XNJKJQbifGnXyecVQhW8pvPJkxRehDY2q6R6jpveGZ+ejs+HE3/JFql+ft4KvXNgpI43kdMw/LnmCqa4vV1Ie3bieu0p2vHRkxdYk1V+CJHk/+b1cuQfpCz+3UfBiqtvz/5kIHPw1HJQLKwUC+SLEbLOkjMIt7+Y2oIxg7SeHkqbNNkk4RruH/VovjPDUazjZYmyQhtMgVJDvB+R8iPlL0fn/fMz/0Qgo/PBaRO/Y9e5eF67CV/nR2z/awenQJa8E9uYBz/bGF6FywLRFao4HJmI7uIAxkk9AGDaEeVZS14Hs2qTl1Z25nwyLoJZlub5W8rDS6KNuhGlQcRstovgEbXBuG/BrGpIHTJNMHkdngxPJieB5QGl0YMW1gKsxDnkIj4T/h1GliMLbQmLY24hXWsX/DbgJcIeg3oDaJ8AE8rs2WU2CWSD1SfFi3bKo+fze0bc4JqDK8WtZ+vADDe36szUXGZqnSVa+5ZotSW/6qm3JaCKmvGXgWqEA+50JGl4k4p+T1vO6Fg2tU+R9d1mDRJe4UEGge5ynohN+bwoLsDsvdA3uNlYLAM6QHBP/ijQUcLjRo+1vVmTVf+D+2kyn4Ekkil/OKeTFXIBaTSWWIZkbSrWIOuxx0xdOR9Q5fYGhATjg8MpNeZjAlYr8wjpMc1sHo7OiImWZ7NotRYxpYrL2iTFQYNtRqUVH0O2mZucOWY8hHPgBivmQrM1mVOhJMJmCaPQvgBXsSkbvCp3MWcVNSbU4EChrTq9Bi2NOSkRti03HQS/sS9lF441UpJv866iWhey+juI/TWLfgxnBOjGXZdlAS+0B/9s6lhUZ1LrIsYnD+Et1Sgb20V3F53X0cROwNzutdk6/G9KYyigcqqCwYWMBgBupxarJlwoDfrWc/Y2xkfFzDVCL6CrqZG8QMQCqwyxgPtTFUIrJFUz2k2kBRNUPkApDbjwx9rRB2pNoD6k3YEIHBhOntY/58Z5U9I1gmhL0Z2G3+BZxk2SDJ4MjzpCqO2beGnFGgESnH7FtI60DRXvgSDRVqi6JCxFRNd7w5ARbCFp/xa6o7BJ5vaMPpL3wzmfiAUo29FsajnMXvOrwxlymfAw43LvnD2lwoeaGbAKgcZL9aOtkNPvTcVbJaREt3amaytl9D3urc8Ic4cQ3SFyL5NGxqYp/8cyweWRyuCH5/1z/6SXpPZkcNaKCH4fKs9SybOu7CytWF/+XK6eNKq0rKs0hZ9zqSzcUvZZCwTlq395Cz8mf8zOhG8nJnw7IFpeBXkiYtXu0YqgOIXGRgRStLYzcwE92wZmLPC5WHysdMp02J/0/QmV6XBwNm0eo9xtKnD1bEm6GwRM3sJkQMbb1qU2h2M0gC0RtxlAr0QNAFRbDByIoYBc6Ha6agUvy0zALNidlUB1knMD+oYK7YVtgZaNBdkHvXS3W4HEijf2oFGk+EMHPg9aaEOdft4tuPEcBwbEmyazP3Sgq2CRNtxFSTvGMiGC57CLZcjfO8uZLmNA56mufAEboLjOWqazlumsZTprmc5aprOWeeGZRkz6WEhvQWpTtJZRVK6vscz+85MEFQlKghYzlHQJSroEJXtIUCKupWUVJMXoVUZBmiWQyW728FS8hazVSAIIjq1B8aHpwQx+10GpQXB6Toho74T4qO+PGPYDD2iPqhBEGdbwKyVW8IYrUaY3vH1iTdZIyx+e3vJCvO0sdbf9kJa3fYqjxRxp91f4jjeZRyyzI6HErkOI/W8eYVEGeVlWFlyziJBySTQvtPvGCxyNqDwFa8QELUijOPlOc0TFxqqutK+uPCU7sD9zaaX2Yn621WRaUeQu7ZtAVX65IAdsQ7STI1T1drmdutxOryO3UxtGDXszuXRPZTuLS1Q9i9sslChyLXPLzyUq32ONeDA9HZ/WiHgwPT3vn7VhxbAPa8sylT2aVryhraWhuD8KU8saSrRmCvRyKBTrvThQfEorzE61Ci9m8Z3haWd42pxfKUguPdmVV2GYin3cX0zEvMI4dZYSGncmBGNKmyUf2BgOOeLkQL/bGVSMwuJjzdqYEimrFJCAltsDq8TpSKavyxcx10sAU//7VQj5O3mYRHo5mYrsDz2PnB+5wzT2C1bhWI1j+5MzjU6sNI7tTyanDQIX8jSl12z7yqJpXXyQJ/DLncpu2sBS1jzLbmLTeQApqSkMack+msH48rpWourY1AWDarlbSJRdtJaB8VVgFv+zIFrs+DQUUV7LS/cKKmcsfYswV3WWjrmutbzruhLJf+ct1dMud9/xgLUMh2pfAQsEosFuV4+w0+2uuzN5fEX2e7V5L3WunLE8cpcuAH7dyvgKhHwCnb8g7EHJxkg0PSAul0JKBfFJ8JUw3zGY8XAHEsKsvDdkwcuQCqUhxHpP2Bf1AqFAe2J62Pg3hyGB6knXn6uPpnZUjmTINdVXvTafilbzT/wLpuh7QtR8Zk2xBjku/63r9mchJOtl3N3jAzeVE6BWyvY8+k72biE2hcdZt46TQ6feGSh2BoqdgWJnoLg/A8UmRg66HovWpKIIobIQjBVzrcmj3Vk3aPOIIKFKO7NYbW4Xcf4QzS/JVyPHjCgIaAk2I+iIJXeBudADDIcEpSfp9ZGDwem+jxKoh+Vfc032SOxLtxEqFmQJe5Qt4nINi+6mtqM6/Az2wnSEVweDxknHRXbiLJOdDx1iuqI041i1wMPhYDz21wIPh6PxNnlGxJaWOhhu51p4k9YSSJUwo8Vdbl8ut/Ng/3bmQpcoDnfnL21mOPa/Oildw9PxkqR1DUHwYqV2DeHxYqR3DdffSfGO06KiE9p1QrvdC+1Sm5xynAllA+IXVDpHjNw7UWEnKuxEhZ2o8FhFhaY/lGDiKqGwC/+nrQd/sbI2hAl+dhmbixEvlfpKAz7qnKKxzFukohRZqktDS2LcuU494cVHaT43Go7rmM+R6looSn/zOR85zMHkocS2v3ZQSWTJhxNSEl0hHlMSq1pT9lYZVdKsuv9Ib2rN24V6s1CWFuqtiMxqhV5jAPOA6UuDZQGEGuCw2HfIDvCO9LAZvYBgUkrA3qbrh06E1GWNfK1ZI7s4eF0cvE521MmOOtlRJzvqskZunTVSYRE9Jh4SFE9V7FJIdikkDz2FpDytVrA4JRhrlkLSya3BJ0c8OIdD9q7jfOFikX0F+tpuNlt4zhcRnDKLfaX+8iWCv0MQu7cU9QiVIOLy9DJhoxX36GuZXPJYRexng/Oxf+AjUn0yHLQiYt9H5KNSybIe+qi0Yn358lEEP6ojC/UHwaEnmWx71V2sny7WT6sUi/G0aVSLLet8FdQLbiv9/JRLic12k4SUYSE+eyFiO+M5dpew0mnlzUQVaDzyF+DxczodTYf+Hj+n07P+qAH542vjfzhWBq7jUNvUYIWv/YDMDZxLddgcOG9KfXePauODQvUDUJqbANhSc46hOU2PjhTvLuOlAW3/fXnZW+LajLytFICuI2B972wiDsEmQmzK9gYRcnsbWkMU2nfOSG6WrzOF6EwhOlOIzhSiM4XoTCGOwRTCJjMMRS5GOJQZQRQoBSlSNChMPCOgRYV6W0DYK7BRfmEVdWwfiivaheFDkcIqWj2UTuU5LB4qQeGfAbC+tUPp6msCt76hg86D2sYO5qltaPHgyZgdlu2DWzyzNwOI7afUSr4zoVPIA04fvFqNwf5sHjykoVvYPThFmQ7jhyrRp20B4RL/H70ZxLh/fuYf+QuqT89a0wPsxRSiUupt2ENU1m4m+z4Ow4i6wtXasDh4I4ldQKCzlOgsJdqnauSRfYW2nY40MM9P5JTlo6m2jwgDntc1uM/SzQrIB8MpWW64LhTUPlrYSiuB6y3Fgj62FKbcj4so7ZQ2tcwsnOlwTswIWI5aR0pfDSbjs/65N31Fqp+fT7dNhLSnsKr2FtshAsuOgA/h4J3s6bmiqZaneHLYlzjbvMI4qlueiKMPorrtjXhREVS3BMZxh0/dcvGdkUcXO7WLndrFTu0SHnXmF535RWd+0UUx7aKY7i6KqTJ5fCcZqmvdLOTZBW/4NBCx28ei3MypVERSGuDSLQVdwzgm117+j3iVI5Vq9c/Hg1P/+KRQvd9AqlWyq4fpPOQ4CLVdh26ivHzNwriogYb0WmvqWC45HtYKYMn0oQQVGaB5SLlGlwx16YvIYFNPbmOsscQx6qvkb5o6R2k2BH6CG3MDMdWwo249wVWlH5RZdf8ON2rV2/naaLS25flklezO6UmC1m8DXiLsMai35NyEbLD6RK4PD/ndSbe6sK5J58vU+TIdiy9TF1QRD6pYIIc0VwKtrIuj2MVRPPA4ivK0Wq4Fioev8iogVBk5GOQCaD4F5fQQ7knginSzM0MyIQF5uWZjlbKrvVnIe3DFTQ3kXQKqevIsbZxqydaxG8b3R/3xed9fxDXqn52O2hJx7cMuvgXRRy1rYVOwcRT28HX471ogOHQz+LYX3lnAdxbwHeHSmHARlmv71bmhs0DIFFGvTY2btLFwKtw+ozWO1Yr8lPx/DStyUn1YnxZxb6j2JF3lYDe6JLdo/mOWLpsZT4oegjvWxZZqN/w0dFo3j+09BKWbY/swwhOvWss8uFLjdiCKNrnU7XQ9yv7YUrOZBbvTsgnAoxLpIvQNEfQL2wIlNsf2QS/d7VZ8SstVnqT85QF/ka4xqNPPuwX3NaE5KyDOqrw8oOd0XRjcRUk7yuYQwXPYxYprZnTtNM/taJ7BADi8j7bXOvOOmmqc7eZdEtEuiWinbW5D22zdcNPOu3hny7TM9iWFC2i+TnravqK2Wb0xvspma/K2otleQB0lc2ExNRTMPdNSyw5PTVm/XrX6GcGZCssV49oVZrwbtbOGaatg5B/ILtKM9XYwvrYdFPjG2CvLrxaPHWV5x3gObe19bRW732LrHSO3Xh1Xq3OpT8EHjcuTanigcWqTtsI9BDm0Cr0xJfuSEMzgLWf3RUWSou2COt8lTI9P7hjHjXkIse6yKDT2gMftaDIeuDaRUQjYwiwm3/zHLwOyQU5hwM4sessL6HqjHId8RB6VhF1As88wUevWffSoJ+acCblugRNYxOtgvsmoWPYh0vxGBYFi+nllIXmG0QGDdUQgTx6tJzXyJod+efe6S6o6yysCe8aszOM7egXX8kmhjEVI3sY1qf1LvMY3QdS27EekSLqJ+YjJ3/Qw7qZncLU9gwfi7JaXncmJw6szyTdL7rSo+ZSJj6bXLRe20WLTBVauQ5RhDZk3L95wJcr0hrdP3AEYafnD01teiLedpe62H9Lytk9xtJgj7f4K3/EmZN/XGfPavA6XKwOel6oMbvrKgmsWrTcZ4cUL7b7xAkcjysBjjRhnjzQSPs6xsaor7St68rsMYM+q89ubrVK1LqGpqVI58Z5X6gOxVrjh0udytcOx2i2dnuqGSJV2S6f90/F0C10hg/ferZf8DoBDl1TapLZy6ShMmWoIepspecqhUKz34kDxKa0w69IqvJjFd4ZdnWFXcxKwIN9zUoCvifLDPj47wYdNAqHzmNWObZRHk5ZFGVxJpdcDqYbo1BU1NNEtwgw1ABLRyig/StKtfz4c+sdiJ9VHWuh2b9JNgcwZLnR3dNoceM6FpX9IoogLgNi9uXvS1b/qlKgd9lK2OM+sHjwimS02ZJrbGTtd8V78LJ7iHD/WTLQDJCqfldmd6eBUbNiODjcX9MsP8WKBWIVdSCRXH0w/hbmGJHHwCF2Q6VyoLVs+ErdkgkjWERd0uziKrzyO4jf+LnmTcFGWW5rMf+efCsG8kyBGzy3vo/T2lnq/diEcuxCOR5W/Tp1r++SqR7iepq8o7UXOEzm6UZZgSif7ztEJsPh/oO0BHRFYmVPKLaVqe6xFbh2ffM3Po61zQoejos4lIQRvwXAkI4TjArbrIZpvFjwQ4ToLZ7/gYvVtWAb9Nd8j01AgKoqUoRFPOQB2YKnpy2R6CwlfQDZCtOHSZJlcZSwTZfQcDIeLzDByQX1xVDpWrmN8Pjif+HMdpPp0tA3XoZ+FK7LYijDdOwvqZhKSMZmJppMw/Etcx4JgwI6m7GJzv0h7PoIp7QccJMGVLzdislBiTmDp2uUns/9YWtbR++lkBtkdhusLyF2MICuZAYJXRaW9psdvYwJiBGU9whFGFW257eC3hI5Ry4e3Ap/K7kgNwOsHQm7IJ6b4Amg4HxwL4cEQBluLaF0idahHPbBxfEgIWvNo6YjB6XRYg44Y9AeDHdMRW3uqyh6CH0s9VWcP8WJefgDc7qulzepnBfJy443zP+dRQ+KKtAy+1PbnhPUr+3zdpliT8KJg6yR3HZX1QqmspW44gtqKCm/kUo+JJv6+J2Xz0VxzsEmZnjt1Z1bqBntyIMTorCNG902Mdi4DncvAa3EZ6Aynd28+w80d9siX6gYXCDtaaRKB592tZ0YjvegvsM9Sjwk2aMoDjXsZ6sEGijl9GYlTZHHVaTtKvnZ6Ohr4x16C6uPBy8jgm2tbLjNVYkfpqp45jmORO0/kAnk2GSLEDn7OeGyZ/cpm6XlF4GM5Tw5sWisrB7ua5ONv0WwDtS6lwe6XpKGRTUJ4Ft6bbv/rjpdQAMcD60YPF8I4CoOppTY3hspTjHUS3JgGDzr4VqvFk3isCRaI6NP6jlT5dUPawo9ss4B7m6VLRsLwWWlrMTKoYiMpELRzOvduKSZzw9YyEzNatWQjxkGkDqr/gb6Wj8HBn+vioeOHuuTEtnwqybtGVk9ewVJhnrAwkbV3YbmpLWUlxrGds+ysxsXl10pr7rfo5inNqxetaGtclklZAocst0kmIq8Vb5WRqGEY6LZXbCQh99vn7dKWe+y1GV5jp8v3ktGLlTdPVF7Hb26Xy+2E868oJlRdO9vO1rWzde1sXVuwdcWoTV9DV7Ujtc1cla3lNkauZIhNVggddim+FQDIC5BT9aakb6cAU/bnK8DMEQnmXM22fbGlYqL2L8C0GD8n0yU5JyPeg2W3GyZP9E2NZ5tFmAnECzhVO2TrMP/FId4ssGlxZBjbXBfYuGOVRA4HusNfpSRyOBhPpzvwD0ztCs3Ma5ow9DQvPNNx4KIlesgoVg2z+2jtEkBlkRxtfRK0LSZoRd5UgHITwW9TGJdCT15k7RonpduyHxC/FmsXBZUiGSJ3+6aKDEHPCKUEMiA/6XsHwVLlcw9hKxkdIfQAYZGgUb0SxKd1fEdIRvLlNlo/RpyIlCQIRvSEa8JqZXpYxQvCovNP5qLo1+AHQuEHF7yKTtSEdyBOszu7o9Ks8v5oHWeXH5N5ocMomVd2B3X0zghMf0wXi/RR6w3Yzjvx0ezuB6DIE1keXJj5F1ectwHR4GJBD7xkQQTbs1Jldt9AzmWbBCwJRC36StozvkqQAX5mAecquoe5ewzxCQQVF9je/ZwGQNdmHKLlm5iIygSJJciBdG9ykn4Ms0XsnkTEin2nIao3mIiChXnoLEiUnT5fOBRPpw6FwvAmDLAJ1Fo8HR3lFWSTH2kLB9Jj3RXmwNow3uj2ySQMK4dysxCFZWzFSyCr2JqpwNUJz85PlGg1XGHjRIvcShmV+OeMcmktXJYQgJwewu+RTqRAsERm6APxxKncJ2XeYnjXOrrF6xwrL3J2PhnUsPYn1Rs4DdZTf+1CPs6sABz7axDDulhYq88Pk/piZKVyS5q/GeJpsqr3wQewCsyZVElKpjrxe0vidyG2RoK2HZ+tuQAzpEix9kXPkUA/yENr6r94nGFh5Eirx2uaAQFsSfmUY2o4w/qct/JEocrf53+i3DpocxO/FqwvW0hv6FA769FLv+JVjvQ5OZ2cT/x90E8nk9PTBpGv/AwLdm6G5p/Y0HEOusyGPvt6CKkNXRuIxaN11K0FgOrshmbV/WccU6veLuWY6sd2fLJKopopwBjAPGD60mBZAKEGOCwHG7IDvCPd2bMXkNeCCn3AMaijXp8vBxuSpac5uNBMPPVghnXR2d50+di6fGxt2KZgObkw0yrr/pb58mIXVjKPBTYISBskOZtG5fhmZ0OW4rQU06dWI0sburQamdo4tVqdiw1FekEhCVtSNaPd5GQzQeUDlNLUbH+snaes1gTqQ9qdsuwE1zPI02qlclLcd5NcTiWUkm9+ps6B9NkcSMu5ywORTLWSe8cldqonpcKz7Xyt4ISPVQ9yPj2v4RxKak/7bQmu9pFnpwWBRq3EG6a44ihS69Thwv1BUL70l7fqLpNMl0mmI2l2RdI4ve+en5wpdwS0lG2mirJNjVuJ81/uTOb8Qkw5xoM6gRvPxsMm8S28HT4PSf9Wcio6JZzvBh+EIq5sJ1HitaRBbXB4qOUK1Q9AnWSCYEudEmJdomuYkGIVzsLcLiv8UQMxuQFt/3152Vvi2oxGu4AqCB1HwPreaQsPQVsoNmV7VaHc3oZ6wkL7LnqumyXtlISdktBfSWhfckPFgV3bMvVg4Z7ihqVAZCFqQYvc8tUN2iuwFYOFVdTRChZXtAuVYBG/FfWBpVN5Dl1gJShKFYFb6gFLV18TuPVVgDoFaKsBzVPbSBfoSRT5KAZbFqKFy3TDXPSLKX1fuZhsf9o/Py67sQawTAzWQHSms9aeUrRj1wgO+mfjqX+UBlL9/LTfpjxtL2rBNsUr9RSEBcHJcSgJ6zLytWFx8ArDXUCg0xp2WsOO4KlH8HyEUHD27z3GmKLjI1TMJ4hJEzDo52yTwsXbxzRbEI73O0uWMZttaNoLiCl1H5OPwTJMNuBAz9I35JQcOAm+JBCbLF1GSCc0Y4qVVt7sxch6koT3DK/xIHhxxMiJu00y4/7lNGrR5pbfsPVDmmPjUoqMHzcQeRrJxAWlLxgAKXfVMY0QFOTymc2F+EuSbtxV08pXx6ZghOnhs+IB3e6jBEoYxw7Q/UTKF8EI8AT7cyhXTF1EVfBFJJoj7fs46bvxYDQYn3mrS6H62XiyTRQueh++RQCeXaTKDc3My14BoOn+kbMKcyqN+sw2ulY4LLrcEpUhfU0aqQshGBYP8Vlrneabk2OxcJuuE5XB8nnRe/pDAwrtkl/x26cai9SSclFEZLiJr7MN4L6I3iOKCgjmsWQRKgsJ63AJ6Ynuy0IcKCnX2+BDCJefBi8N+i1FqVcPScG6YJcpJgqgZWkn1kZGJGl8YOZ3pE+F9vhwJFx1wwSwWXspj4ORwyS4umSPGKBtjUYNFT6URE6nYHs9qiIkV4Q3GqvNj0R3d/DEfI9u4iUYlyyNFGMfRWmwlsUYNTwHCxUaSJZU45fJJKMYCZghsSh6bxgoYFWkm7fQBdDr7BVDp8Ue3Yo5yakULuVjmPM3klzddwFNOxbO1kLrQXgqwjPE+UOUeU/22IKNBM5oI6qnBoFGUCaUEIZpZjF+8lvBkpAXuC4BewQpeXS/iQnW5wk9GKYhB3VBiV7SOoaEcTRMMgtmW7xPZS5t7JEqCXzOZ4MprW60WIuCBkcGL+qD5LTE9ZPXXkY0XERmfET626wRZkujBvxGNSjWYulUS1dLYVuqSZmnECldbQK6hfr1KgBhqKbOYacvb2SXjvSlQTT2e9Ktsbb2gtfLPisi128dbd4/MrxfpPl60es9os3TT3jI+SIBm0YsOyQlf1iCumKKvFzFqgcJl1Tiinj1iopV7Dx+qpfp8kfO8Bo5cr98loxw6RHWK3odYQUWQeBzfoRmyaIc75D2eiFW+JnJVDP8pAgZ12cpwtA2Q0TD0gQclhJXsAtocy3+vbMDQqwsovk1CxDPHj3VnBWK8PEM5FrjGKxRZg9WK+2rXlvGoEWnKrNUOWcarkPFZevjkQKNeTbjrkYZfVDJob8gT+NTHlvOcKKUvBi82EpROvvFXN2N+ISexkiKRrBDqQQnfmczKtZv64j2AzFBctvKDyjNs8XzIpqw+AIlQiZmb7cWOBs7W3okavx0KRTKpUwoJqX8LxSaGJCl07lI5h8Jl3z/VOxBJtEGOjaildCuYHWE5bZO61ftK4KgL/J8k1n4l2NqYCt5GbJYifadS1b5TlzThVof0nwNorwNITYNsIteZqQCwa2yBtLHNeHiVqTsYr4kSATiT+PPWZDzioTjMWo63iT0+muvkwsBLMPslwgmS3b1mlBGudGcl9HtzGmp3jYjbS51vPq/X5q4Kbkn9yTKTGB91L6i112QC/ol/yC+2Tf736jsdhHcZ+mGgcuSbiNEq2m/VxifPQ766NfsC0ajihe3J5FJj+VzoAYHISRyB2JbiZhRrrRV9QbVAu9bx6G8AiwlKrIdzC4I5DmEaOHmF1I5IDY2N6jH4k7mJdJ4mR/yGGXy/dPR2XjqLZMn1c9Hg61l8qhXR5zzfOnRvFlaDOA5RQ/03XQLcclzTQWJ6Fa6vZoch6uuP5MXNPaeNNWCiFfKVPNCtCaKLrVO2doZ6id/ZyjHAcDsdBxQabh4JlArdYIjcEBqNQUIE79Z5kUNQIP1A2CqFMx7g+uQIpCZgmItIlnz5dUXGENJbvMx8qOLezESljBJAb3yucbCgEcWFze73lmyaC3EtpOxobYCb4M8InTf/D1NbECewCcqsdjk3JmSfSKHkTrDUKfzP5JGv/+Z1/6D1jCEHB451dSwD+Rgyffe2V3wDsjXnNDmJ8HPX24+EiZLQorOhZv+gUSE2SBAJxz3FVLBaYCgwmLHDJhwOM74HHZAn+3NyLYSb9uyZP0tCZ3Um7TBIPzyGjfBMDExJDILLqr7u9tkdBNnD2EGCoYs/geloglZeP9gZirwGPBLVRVqEyKOVCkNgocCKh/g6VjtQk5Ho/O+v10IIVkHo3Zo0H1Y/LLECE60wYfmHCbFFa/1edytoafovOD4JIxW6uYflVaeRYEcXQ5PJCalDnSJNy79lGk7o6nwZBgWznwklO3PaBXyHPLntSiokDlJsUSl1tyu+Gd8euvi9DgUJLO9SURmA0v2HRJewBrskn1tARRcxcX7E2sTdrrgEB0n8/h7PN/Qk8mKc3PyNHEXz/Wg1CBMGutwdHqtJsNb0ykIv3IQJIuL23KmazVROD88MwoaZQNWKWQilK9lJFvFSWFEh94huRHLSJr9ugksKkYUhEmd8YPlBoKjbFagyuc8AsI4Cqo55t6ic+HLgI/FDX8N47k8WoK59qxC7ICPH3PrCPJ+CSxRZseH9VFNhjlaHSNJdno2Oht6R2eE6pPT7U11le7TQ9yxOxItltxh3TMC54xKAeWTgtN6Fd3QRLu5CLXWjlnZFqhabcu+kbNl9ItQZrEkNBX2wLAuN3ajz7/kBvOH9JFGpypX6zDsVLapDlxLTkcsjMmkKZvW7OpS9013IEg1c5gHOEQwyQ3oVuHxAC8OikGEcg3p4pbJNBIqjInnLHqVjXC1iVEldAXSLMOPRq2jVJOMp9P+xF9NckZ6HbWIDw9RV6I2tYbCRDtUO9Ga5BefKb3T2KWDkUtOSfcXp36E00BaZI6tUAjvLvdhj+l7kcxrUUQ2g7idkHqbhxzXW+RtKi5qKnU8nudK9YWG8raB30EqvTT46Ecw11xCtwdJ5y3xwr0lap6HlxFL6oAt/r+6LP4/xbkWN4dWUnFQZjzgWAu2/urKaLaC0W/hcrWI8vfBP/u9QW/4rz8GuuGZVvwpfewFn6N5vFn2gp/i+4d/vUz/gYvOf+Do/Qfq2fv7+RD4+yR4+A/grgPSA0CGDhPW/xyKXJNrRdfq/AA6P4DOD6DzA+j8ADo/gM4PYAs/gGbm/r03BO8l6SN5DliwS23QC7MEG7yM/b+65IrFJxWik8br+XUDNfVYPO2qj4sSksPRTWxl8KaLAD0iDyGyGKftG9b1NgZwjqG/eNXzMoVDW/opGo7dKO50Mjk9q6GBnUwG52e7NYpj8Q9bjnt4VSkcUqJwp/1Cz1tKDrqt1WoRl1gg4NJNkNjHXvfvKViyBfO4wyKPRYlph3ZWW/OZqJYh79LI0f9GPzXTHklg11UjHac9JIbYOqPIziiyM4p8SUaRpXrTwyFw/cwjry3XMQZIcNOByCQwfxYx1hEdESV/mxjunRCyTeFcHjuOj88clhCy4nuYPfEozPTdToysAa4Afrx1tXYfVcnPpVyacsJGgN24sARWSzuY4YzLvEV8egFrP0siLajWuxyCT2d8B+5S6IdHRTUmTEgcaXtEh1CRC30o9JdkLzk9Px2O/an16Xl/PGyHWvewsHhWwn1Lat1lcAEO/DrhXkEe4ojgpkmz+uS842DvgLR/3XaywYEZyh6KKGorAZSX1KlK1NSKfKlUqFRTkuQnPjpymVF/OhiPB/5WqtPB+dm4RSvVZxUcYSSWZodZoBXrGF/qogmfh8dDTtREOITMiBCzd8qV5eoyiH6LczcZi/TAXl8thLHFXhHWmF1dMUqbL9chiaIayJ9ehNDJLWTqJEudZKmTLL1IyRJjFPZNmGq5OIoAuiWHeBGVSYRY+BQh/pByDopkEmqsmdqhzcGay03XYk8mG6uMSpQ1jjLYRn80mvgHfCPVz86HLSVh+Qj7Zz/9PBfKBcvEktSnAL7xZCoht7JK/MKb8TMVUviyZC4s8EZG4VusSU8fEAsUw3Pnbj6octvjtGJZ8g6NiHof9HftXiMT3DZJiHKtpRtuz4HGsHRXUsqihNMzFgobgzuNyxkLeSj1UF+CWaO0YTWTAJd3y/a9TSIYz0i0FzkNX6KnOIbVbiB0OQI3Fad1Jsf2uyCJw4KZ6QVuWXqjzi03iwWGJimbMH8sNdcU90tXJKAJzCxakju/WPTlIlpb39LbPMq+w0fUyHYHyUwAWz8+xLOHUnBAdfDV4WB8DPN3EJBNjMiQR1ScgIYoIL8m3HpIgLemKc/XIouJjI9n5lQ5Icy6jFAXUzsPQg1Hc8aDY6PxQBVYkYwl51bpPFvqlmI6Gak8kolb3mlpWxTiFYmWzEH8oEwpvjWmqVqn6S98B7gTrhitdAcK0+DgL3xvD/bbE/GUijoMSl4RdN5J7wwiXhHlYQBW6AtM0cn0nAl1qs7mb+HNeSpJK8lUkLDRdzHpjyNAN6VPD2QWqakQbOiWSaOcSHX/hueoFCLEGfUXrOhAxK3MFOtSPIJ1I9ZYtM1RSrsn/cmgRujqSX862iUjs08CTuI3fzJO8TMtaNA4AIQ0O79JLxIKpKukCThkPzQZTSLjpjoEnaTC8jYCkgVBH/QJAA8kAI9M8Df3I/stYTmT+a2pVxy712w0AXAEeSmjiRJLjNYVxt57RGjTjFDGz7ZXZpZFyG3OZ8C26PdFCP6BE3c0J28KbpiyiTP4gr6Fxv5r56T93TeyR+5h0zsuC+WytOmwV0indoumYVhSiWNCL6iUq0AX2IxZAUhXl+VgCq4uUbLvNV7ukqHqA97WjyGgRzVlWtAKXVkW48259DyppihYMIvNSrBubnkd7TivIFTrQWc3yU/DtY/kpCAh4KwkzrULxpJJhz1OnqMfndPkEeLKpRKV0p3DkQiYqVx1mUA7XHrLQPFk1TVX9HcfRaSWC8Kahotn59Kt8fEUSSIGobLMBrJNxZgJV+FtTB2eafSHOeOxQw3r8bgOimdWZ5Zp1VRvIQOE7pprlR0n+zk6Oz0da5qxCvYTqp+PGhhbYTtaSMr+59XO0rLbWdfd1jL2ntc2krGWWhL6jGrdG4U9I41FRIWyNfMqHI0UVqbsgLKIG0UgADiptWg0nqHBrplVt+XVHLx0MMvSPH+7ZHEluHECN/aPFtS1vwgWUZsKb0Px8pNpQiqX4cnwZEJQvEmfaHYPVngrEL6JZCtmibIdMdWJsANaylor+kytXfDbgJcIewzqDaB9AnZFpCqNcBbF1PgX2WD1SZkXdVEBW4oKKGmTcPEpxa0C0mKV5uDSOgsWqSnJ8IQZ1kUXVNEdVNHnrlyvSNtwgUYRdq8lt1u5LENoNTPKCbIwXm/xZBh9aE8lmN6AH8DbOSG6aeIteGDTOFn3qCpG/0yopoia760fU6OAEKIrqrVZE5iYbfJ0Ec9P2pAsVfcgYn4VaLXjC1RZGjtRIQ007p6FBsrEFNi9L4a9zDUzJJvWkrxIlSwBmb0zcqA+G1zawhNZUMDTR865GsWVUhmSkJPjK2eCFHKQZYS9sFR+qqNLwrwQHEjjS7HT4BrFEHpJ2OIRxJAt76Hw+uTacR+gsED8jvn+0TI60VGpMmo2EGydCdSHtArAGkLM/IiQTQRtE/rOZbEsT+ufc+O8KVaYEGultu+c8QCaDg8KaxBV2PH/dQPpU8yQr38S3xy+22LwJcQag4FFxMOciQY4LuHKSUFvy8GTDcRS14iK3/L5+3m6uaX8oJyR07haTK8l++pf1WqbWVaXSHr25vpXxjTj/vi665y0oc5EjFNK3RcFOA5Rj4szBp+9EpHPkTvajc4Hg/Oht6MdrX422Fr2sw/nKafoQ0917KxUXwBS7kJoVGnZn9DkvlnoB/IsPW3JfNcCQfnqX97Cjyl8/U6d416rS9NOyJLXQYCIKLh70jSZw3srmgIR35eRHo+hSUkalgu/kpPt1DGpjooaps9m0ZESGeOzyempdwRIWn3UgMhANlJ7ea6eMdGUr6LJ2vnaeiZzxftUM9krwYgrq06dBVarlA5EkyTXuJ0yQ3Zj65HMgt2pkQTg3YnbDOgbMtYXtgV6NsTiPpi5Ene5FZ/Scp0eKX95wF+kawzq9PNuwX1NaKsKiLMqLw/oOV0XBndR0o42NUTwHHaxDNlup1p9NtUqGLKG99H2alXeUVOVqt38NalTK2PfNEBxnTq1U6e2qk61EIWRCwS5+mVqVPuuwz02HzkhItETdSp1qnqqfLWp1uRtTaq9gDpa1MJiamhQe6ZF0+rhKYfnk/Kga85Z9qr1qwjq1QJ42GrW4ox3o1fVEHYVjEoVqmb+HF1p2P742nYw9xojXRHfHpAxGDmaxLaJAj0znefQ1t7X1iH7LbbeMXIrjh0Z8vi1tNTGUr5VpTXW1MUmzdjDKMaewSn0DLqSk7Ac21nxr22iFY/JRv7dLEMQvWpB2dRHLAkYKzZzFcp1iDKsIctvhTdciTK94e0TT4mFtPzh6a3Il4W2naXuth/S8rZPcbSYI+3+Ct/xJmS7acTt+Ht0TZOfmkdYlEHsxpUF1yxabzLC3xTafeMFjkaUKcIaMW4JaSRSncXGqq60r+iBb0UbsLR3Gk4ylTJzhxrTXuHkCPUFvTdcqFoIp8jFtTXDKYre8MSmHJGigQkJliQsOQ2lb/XFYrPxtgsaojdhGcLIdnBEQqOYQuZi4/As0vum44ELHxkFgkBkMfnmP/7fSoBsMGwYsDOLo/MCuhETAod8BMoeLDEbeVnluqkmhbsv0lR8c5aY/hZkDQtyyLgHD0fVIvsix9p21kxC6KMDBusIcjhDXgQ58gaCdojuVdf6M7cisGfikHl8R1/ntbygVHQRErIZYnP9Eq+xTdhaM7Y3y5wSNUNjw5yCxgDXjjn0CpZVzmeH9uFYjXKGp8NR398oh1Q/31Zdtg+TnAZKo1rGC4b26CjscWpIcptpccqhUKz34kDxKa2wTdIqvJjFd9ZJnXVSc36kIHnzZEdeh/US+nWPQe20WTji2Wn56BUBT02UqBJQD0fHv+du/3jNzknr9wSP2KbVOFZTJkhP628vTapPh5NtYrV9o4riPNqDu7xhwsZmwcl5sGYqyzGhnzDdpumkXojo69lDNN8somKgbSEcbRJjW2uLh2ArGvtZ+ENbac6neNLppV+uz+pOSBF1iJy+e7lL9CWyK1IxEjmS96DC0dMNGFqeb4LxlsL+k+ArIURj8vwK2z7ycL835B7LkApg4Ar34MGEKCq9QAhDn5hMPf7NoRRSPem6EPXRlHTLkQyWXn3Va/OpaDX/xL9gQtsnRGRr1hRrkOPy37qeZkbeuduIUTqPD1EiA/58B5pEKk7y6DsB/0LsCM9MZqkUHPqRfE2uE8QsMlWPcMfoV+wdp23om6kFbsbRlP00ewVSIgfXntFH8pI658MzjO5oNkejDNdWdw1hn40UQdrDSGNClyiSmdoNglEVQw1aECxeQFIazcJ8bek/FhGsxdT5QCeLhfX1MYzXbD1683BuXp5skyR2LRBrF4Oph7c0mLXx7SFamB/yTU55YmuCizR3aVlEZK75pQ1oUUDDeXnE+YJI6ljodZ2UARt/OSIgwPsogYrRDuNwFSnBPfIWBjGKmb0LKhHM4y1WQiXzLWaY8naWwEhSB68hyo9VBjyajiYjfxnwaHrWP9+O0aCALzV45XV2Y/F6g3vN0HMzM4PzFmODsr0O4ruAMP88kyAox6BsEX0PQTlai/c4EMP3G1fqR5CRtwWamlwZI2TKLaOlBGj3MOGEVZsA8TorfI2cuq4EiVZvd2ARRm+ZGqwuXOqtvUo4sdWqPeUUatFsNrBi4YG17UI7lr1j2XfKsuusZMe1v06uHcdPz8enbzn+0XDmYmUFtly8Y1vx5OpdebUMeQP+lvydgznbvrz/rfH93f9XomGdMNOS+MTZW9VnMRTAV6vsWBVow9HZeQ0F2nB0PmiQ7Ajb1sMMNm3vee0gANZSDyfYdGFleLDp4qGvs+jqyABm1f1766r1bueuqyEgK0iAVRLVdJ9lAPOA6UuDZQGEGuAw/2VkB3hHutcUyx8PJs236fqhYzq70NCvNTR058vc+TJ3oaFNsyL1huh+zYhjs6rYxYnu4kQfepxoeVoth1/FxdaPE+0kt+CTw5/XYZDcil108eoy/p9xNq/TGtrBjO5brNOSz1qBo/UT4zi81r66+ONjNVk4PR/UEO2Q6sNJf2vRzj4c15ySDd1zzVmpvnzjKHzX6vDi/iA49EDSba+6c9XqXLVaJUmMJ0wjS2xe+3WQJ3qYnn1pnIpzqKF1MsNAbZ/h1O4RUTwZIYyOXPs06J9Nxv7ap0F/MmyQ6tS1xQeqgcJOQG011Kq45gNSRaFLdOij8AvhQ7HoIPBQTBWqH4BCxVz8lloVC1nZaiqkeHcRrQ1o++/Ly94S12bkbYX4dR0B63unLzsEfZnYlO2VZXJ7G2rKCu0709Yug2qnJjskL0cLVxhCfuz2lynICtdd8uzGM4FH/LWeEm/tmL0CWzVWWEUdvVhxRbtQihXRZFEjVjqV59CGVYLCP8JvfU1Y6eprAre+EkwnJG1FmHlqG2jDPCmr59eLve5sZl/dfPAhiJra0oShDLVDHVbGfNs6MUzYdPSKsf54MPWXOpHqw+GgFanTXpRjpbIWQ0NWWrOZxOU4VGV1WfrasDh4tdkuINDpzjrdWZcbvk1ihvt5X4br8NmJF21shFj5Qlkt/aYZLt+SYtYc9KjOBCdRBNM4h4Vq5Mi19v1YVV7nZ0P/OCKk9mh0Vp/2sDfrmWgNfd9koAMarV9XcOXmLrrkiN8MISSZ6fvgA8Toz1kWOikQ6UTSXdyAWs/xQQr1xLEAZY11jnTpLP1QJnNQUhFaPV5T2StkouBTjql6h/U5d9IPbVEr4WwWrdahCpKwS4olSu7JoiJqcwH1qb5ZhRGjw2iLxySpzR/lvcUDw4K/2DJRdS6BBpYYGDYoQaPxuMxTbM9p7HU+8lBf49H0tD/0f6JJ9clom1Bfzxzb6qZubCslFnZHLrLPxYHGsCpbuyOiMI840u7SvzJVvc+6L8y6264/CGsGWrasCgrxAlEYbEeI7CuU1011KK/cO5ZXk2PhHcdr70ZqhQgateOKe7Aol4xB2BmbQlZEmqxB+2cHKGt0qcuDXIhVyWrP4QqBBV9rsraPgmYtX9tHLedn62vTLBNaXZuHeajcu21t0RpJ69taqJliyrVGUesZUky1tbCOvX9FIQa6OIFdnMDnjxMoVOq0lhGrLy+yvbsJFMinEMkY6dtOYJXmEMSuEKydfQ4u/UK1Sydr3p3ydWITpiRxvlmtUhZoMVwB2mLX7gXmG+C7UQhqKKQjtWMaYrxVF9CwTDr3LQJRU+HDx2SdPd1EZLYEunsN21+YjSOCvyGZg0bk8pNWNGPugh4RZpkopXVhAIlzyaHVTzWvxBOEsR9cBMqUqWD7AWgNrjQVrI0UbuEESI8Whgk18szmb6H+k5VSQNftQZ7ke/q838VkOvxO2cJGuiSxmJPghl5PuRgwMYaHL828IUElvuYo0Xd2eYyxXDkKkJ6PU4o5Hpz3p1NvRSOpPuhvl64AP9PPonhk55cKtPHNlKckzpmEQuDW2UO8mFceLmBTuHwDzn1TIhWR7SUUYldbh+6DM8/mHCdO+V60vI3mc+vJY/fmJLi6o/pYFnafi3sVeqiCUI9RabohM3gMAWlAr3XABhRgR7CTbvosTDyKo5r+T9oVbc4Wee8U4S8ywsg8244xcZyUvKdBxGfANur3RSD+gSu7KN5OgQmRTdDA+8hGGgdBOzA7OQZqdXvb/YNkiqvAvBMuWZsKe4504vWqcNYwD/kjQzDosM4zViD0CwC7uiwHWUAq4HmaXuslb3sHbPkOsge405Dp/wR1YPox3pybNSXVRClZH+MeNytwBqJM/GKRPqJXhPZNhUMmdR5tBaPo7i4C4UkEYgVCzS9XhrxBlFJWnhVXc/x0/T6IClK0vYMzJoahJy9J1Qc1LgALCN14LjSLfgfR0VUWKcsFng4bq6kdYxesndB1iSpYOxTe33iXtYAdySx3GZ8TWdO7YJ2FSU6YL5CdcxEZHDIOYEZaKJD2+GU0x4ca6Pf24bId736tH/iD4eHRWZW48tihRpfxGraPTj1h/DeAjuaOdfGzFvQVu6whDdICt2aoRB9OptjZRGeOb8kJIOcQmNaj4ZPPTs/Pz/355LPTaX+wPafsPjl755jxnfZmnfHmDVjoI3AfQdPOlF2XZyHcm1JBXyVC4gadRRol1+iXimchSGezTUYpv5PgwoNYkqqdtU0TOyh6uPZl4sSfv9x8DPow9iahsuWMuTIZ5qpC36TTC9yuKQr+B5ujoeC7jmFWlzeXn74Pgnka5cnv1kK9QYi3LHzqUb9g9hjmwSL+JQr+UxpG9AJp//E3kG7+5/+Z3n6K8/XfvAlck8mt3OZgqddH+Q/dtagIZ7i6scf+NTsZjFxZxEtmlwwOZzDTxZMegWZNXW0Ifwy6guCX6OkR+ouNfBCsI32xiggyuiK/YSCyIeQEAAokJ4y0lCeE8Kof/++Lz18/fQwGwT8/x8n74LRHXpTf3gd/FnP4l3kkQtCA5O957T6v3f8X+YN86GOtC3vN6Dd9Qy9mqA/9jUE78MPMWudMuaa8bnwVCNV7xmloSYmeBJec3uD3iDoizxiWhEAHc0p0ci1bj2BNqiNieoT0No+y72rXeDufnQJiRyz2NqL6RHbuUK0YnYWpXGITsuIYFPVXYoq4BpkCyXUR2b7VuHdy8/gNIsu0MFKtO3XQV2r4bFdqO4bjYHiMChXhLVk+I8q8VWSUdkjEfdJkMoRSXrwl54DQdaZmj/VHL5swxCiwHWFezqiUchcviJ8Yn/bP/NmJ8engbLRjxRuDcc7Q0pcGmgs2Ri7QdJqUsBUlKCqkoAYvEk7qRZmDhrMOLmUeyMP2xIKpzuilFrOBHqJw9lB+9FwGdx9COFUxNWoCHNY/Ofkf9XwXavBz8qb90MDV/1qLtOSZsb2MndOdynCaz3yNxJbNS3X5tvzTFvKiOn8NA4Xi6czXYCtqOm4lpuC5x2v3SmTJHidARmhqJ5wfhrX3ztLXZuJfK9u+U0a9FoXPb8KKORqCFC/xouhhxzQLtjL+2CLgS6h2g2h/VkL7sNQX4i4o88tIJ5qoqdF//9f/yhXB1Ck8WlJ4vHOoO+wBDHZnLS0qzY1X3a/T9BetPw/M0Kq245o8R/PNInon5UOaM9uzsx7YJBxsB+4ryGKv9KjcqQfR73mgPtjbnC2VGgreqaDFmlNPolvZUmd2OQANpacVSsYyD5IomjMqRQjh6MMWUG7Yegx/JXjOGXo/0QbIDJdCiW4c5UdoHzg8P+ufn058GRVa/byB3sN5pA7TrRE9AbVj72OLPpzg+/ga8eD7aN2TWjCoDrxvVt1/hHe16O2Cu1vITIvubpXsLsq+BK3fBrxE2GNQbymaPrLB6pMWZKXzYOxyTHfB87vg+UcbPF8xLDeEgMZJuS7ddIN002pexUD6WlmXYbrLMH3gGablabUC6yueuSqmPqHzIire0aLql1NYeCx9VyLFnUWlFbHYjzAGrbZvn6LvgMexnVvQIq+UiDAyrR5oSPitEwmjF1LJR4xbcR2vzQ8XWRQaH/6SZr8EH0Cik2n3Rv9aqA1bYNel3/SaPAIX6WSxMEMsqM96fawDHowh+ETOOxqmgZU4WlnTtEsQIBgzVd8MgBI8Ck66/5EaUzI+Y/WtyRifmzttl4pC95ayoVKU0zRnAypZyR2yyVKRTcyCapbJKI88Y8PwfDg9Oxv7CytJ9Uk7ssp9ZGwoEIUcvWI5G8qFefUFdUeRr6GOkKgWCA49TUPbC+8yNHQZGjpauCGdIuLk7VNji8zBP3m5DMZHKRRmKcw4MGbypWfb8Fejqm5xJepnvPgYyZLJYNI/844UTaufD+vTJa5N1h6oqxwiUi7JnZr/mKXLRnrUUPQQ3LEuttSlYuegtioVWfvhaFLRFeKKVKzqSUMAPCctupfNrlYZH4imWK56O2Wl7MbWE5sFu1MTC8A/cyT6Q9wCLew9sg966W634lNarrMn5S8P+It0jUGdft4tuK8JPVoBcVbl5QE9p+vC4C5K2rGWCBE8h10sQ2HTmU48m+lEzuS425tN8I6amkzYzbt42dvFy+7MJTpziZ0FOzZxhhlPu4gFyswk7GsPV9rmspiUCbiQormEerV8rSWsyduWEvYC6lhJFBZTw0KiZxovWhkhGCPWq7afQLAw4vQmzCiKM96N3YSGu6tgVGowYSgmI81+dQfja9vBQh/qY6+sjCB45nQrxr3n0Nbe17YR8VtsvWPkNgzB7ULEtbTMQqQUsIlViElH9jAqsmdwDz2D1uRkrZf5CB5sHf7dLCGroQb7D+qjmXGBCzVosZn+QK5DlGENmbIfb7gSZXrD2yduH4C0/OHpLS/E285Sd9sPaXnbpzhazJF2f4XveBOy7+tsQ33UWMQH8yyLsiBnhWZw+vUmIzxPod03XuBoRBklrBEPDlRsJPJbxMaqrrSv6MnfQrNSePJM24EXkf6694YLnJ/sh5eLsp9cOVkUchCBOvmgtBWeIoUj0kJvDAMsCXdOzS+svljuYt52QbOPJAwbpZnAH+TARDS/qnFmFul90/EgmCoZBSLoZzH55j/+30qAbPBuGLAzi7nzArreKMchH0GaVHZEzT5ZkEK+01wDlVC8vKY5IbgWinAb5JDNWSASjqGF8RNH1gbkqZ9ojA5InTjJc0bIHjnyBhImiO71nDzqmVsR2DPJyDy+o6/zWt5QKsUICdkMsQp+accAqkTncQgKxlbMnzB9gcv6qUzNYho/fS5TyBypkvFsOh37J3KA6mf9VnSM+zB9KtWo6XZPpRVr65qOwuqphty3mc6nHArFei8OFJ/SCgswrcKLWXxnA9bZgDXnVFS+2UpWxWUX9MLNxPTIUNRwaq8RBekMMBMxadZFFXuJRDpgKaaJ4EQYj8gdRaNoKnbiiv1HS4/VJn06GY7O/W3SSfUmkf74lkVz79zg31QayF0F0+BTMnC2CFrKhS/kJbITF+YWFwesG/x8Rx6waLZRUkealMCO58ZPUi31y4HYs1iB+TRdtxbm2pVHfmsg8INTbtsgxUg7Wj6ejkCkaW0IB4itZRmnqjOnZZ0hUNncEbY05jFPuTHsk6MxDbOVWLk3FZeRP6SbBUF2i9zdE7bFXtsmb7lHtJxvxju6m7uOACAvpOxueEQ7w43jJM+7JN1dku7DS9L9F5iGolPjXMiPoUk0P9lJWm7XoDInsv+whJ4lEDKZsK/iG5oDgBcqWbwkttVORb/JQOqf0kdS3AvIv73gczSPN8te8FN8/8D+S8rQvARHY4vC119IvP1N+KvUTbyNMzJd6u2abK/4tEe+V0yhkvHVtpxdZBV/14ffFcyxg+EVxcfK8U7ORud9f46XVJ9uF9peSSueN1xk8eZzPRY4v0Bjm3GQ+96RvR3Zu2+yV/bZ0bwvnOa9eeD0LX09IMS1kLk75C36+9Q6MUxjVyTznc1FRO2eX1oU3ldRQCOJe4QYJ28lS6JM7VkocWg4tzySl12OBmf8Pkpg4rpfe8Vkj8eEm+9DgW6+lpL+LQhnfZc7ytmLcpb5AfcZWACbxK5Dwc/gWVQR36Hm39PbQiR4R8D3uvHedc2lkm3qlPtXrMax0u7n4/OBvxURVB/Xp92dp+Ywo72jR6C21zq26MOJUYCvEQ9SgNY9qQWDatd9s+r+3WnVorfzp1X92F78VklU07+VAcwDpi8NlgUQGskpiw7GyA7wjsx8lQSbUkPj23T90DHsXWz21xqbvXM27pyNu9jsztjsRdNGoCQRz2NVsQvU3gVqP/RA7fK0Wh65ittt4pJbQnv5utnuySzZGS/+xVoklzGsByFoasXDDJfv1BEG4T5mX0sZ6mONZHk6nAz9A2xD9ZbEQ/vwMiuXiehuZuU160tGjsLRrA4X7w+CQ4+t3faqO7+qzq/qeQgYh5rixZMxeuSdverKHBNByJevZjAnFTcdp2FCzLXBQcGYPRscaO6MS/QSgnAPJ2c1EhlD9XEDB/nSTT5Q9ZZ92LbQcTlWf0B6LvdiHcouZ4OT2hDx0HoVqh+AtsaEwJYqG7Ozgg4MKd5dPGsD2v778rK3xLUZeVsBfl1HwPreKeMOQRknNmV7TZzc3oZquEL7zua4y4/c6eAOUwdnow1Dg4AhgjLtW+HmSw7feDHweL82w+OrerNXYOvdCquoo3QrrmgXGrcixiyq20qn8hyqtkpQ+Mf3ra9mK119TeDW17DpNKWtZTNPbSNVmyeZ1WVH7rIjd9mRX1p25CpJzMFIP9tR4jqFNLmfHNSh4PMSiB5/1uTR2emwRtbk0Vl/0p5kdC+aXa/d95GQ1tLxFoR7x6HnrStsqg2Lg9f57gICneK3U/x2JHRD8sYV7vDZyZrSuIu+TpD8CsZrCJwJeOc2nP3COEmyu5vFWll2+mZXVsEX7fCKRjaLkkpHqeTtjyenA38lL6nehJTZW+TIm11Ejizs/WGGjbxpHjay1aVzhtVn3Rdm3W3XH4QOSsYlQ7CkODqYQL6Lw2A75Uh1YEoDQlvFpvQ9HVr4UDkakPetHgvvuLt7t/ewV2dYedSJPnoZrkMX1wZlu+DcxOTJikiTNUjK7TCjTXavUxe/IufDLuhoF4BpuwBMUZgtYhZEshiI6SMvDCoiMkmljeiNxWjioYcKyFqzO/MNLgR4MV9/LMZm+kQLgtIQTQRiZKsgUpNrRope8AzMlOYQhqcQlol9Di79gjLRfaVCX95OWj6zGedayBcoDleA5NglPXmBcZnYdhTDMglFd92oTNj+diGZvKQSHOZfBW3y7NIIewKlShWdgjKMyfFo9picoUiN6YGRru3SY1WQDCaTib/XG6k+bSJVQDfvmRQihY2U/BFNbYmxD7KqxT+4adNvBkFLVvA++AA5LnMmqlD6bB8uXIx+rRvylEshLJOfnXCbGoDIexICGAscZqTBzrBDgtr8KUClOSf15RMlp0k3b+YJMvcLFEtaYZxFoYmx/cE73q4LpFuHlTtIuk4cCzCSt86RbhVLP5SZdykTNFo9XlObV0j6y6ccU7N61ufcqR1rSxcXzmbRah0qvnWX+rgouSeLimjiKKhPPX5U9FY6jLZ4jJhuSO7t06fQIW4tyIfLwl0q2SI1qAZJASHu0ZQ+J8HHkADUTSAqtE6wGjsNQgEBMT2lnNoU1KsXrod5MgKvV3ArQejMFxB+sz85P6sRfrM/mQw7/RWy/a9RhVVr9S9Xi2XIyXapyDpIlQ7uu1tHq1PJf37V2Pn96nfqnXiPoMNyiaLus4WVgb1taaHS5NxjobLuLhaqaN3dLNTX117u6rZOvM3NSltctchC7rFgUXUXa8XSNLe4yo5p7xSynUK2U8h2Ctni9FgvRg6dVmYnsm/oE7vcZLjfpjEj0bJ0Hqj6UrR0SoDEBLxNkHPEBnmuVnG8iSudmt4uAc9zanvBdf/dR8D7QOfszZ+uMAOHxXkk6il/BO4/Hpte9lyQC6iFimx5rXeFL7KfVRhnIgEmv3BzZqcB+J2ZXUA7iq0IM/eQUrIwvQV8D67noiPeWHgaC7RdmPmxWqVPTgfn5/5W6ZPT4emovlTvhu8TW4HbrU4T7ewmktENz5aGHpqrSy6VjwtHR4RsKGZa8yEiwT3XLc4Ug/yF4ODP9Cg2Edt8FlOlgid+pMsEOI/gM7wkmDPKYOXkENEvc/ImAv0TGeCgVwZYJ/S+wKXSLop8apELToOXFdPVcaxfsjVbcSNw/gwd+4cspjyivRcqrEP9Hfimt3Upm5G1z/hcGBUKLn4cbOzRRpDkHcFQLlAdqn/fZTFORXFprXBkNd5KZ9SbPWZ6xuLvlKok6JEy/MqZE7rpdnVLaIkQnlZ4du7CmTg4zCYxJqRMfPdkk17sujMv1Dgkb9ISTwttT+FYX8Pp+dn5mf9rOD0/7583ew1LbYNEZJsGSOhaa1ry/hWNexDkE+dlx+yNJ95V7365Kif5yDybr7bOAgbaXOUm3SCkodGeMUXCkJfVF/GLbSTcNM6h3Y94QEvAb0c3bCjM9KPMmLf7hSjeYqe437tOYtfbKtMbHu2mzo6pyKpb+sy3+SwJOH9WNNXzB0UpzsHxFBmUHyUImdgFEH70WzTbiDdfpzh/z41dANQUo4+UgIaLof/g9CDGuLOT4AL9Dg8h4cjzIpEqpsovEpnuouR8KGTFHzJAEiW0WUUsUqpo6ykJS8/S0PSUFmORUjsT+ZuQaOSTKX3FmNUjfIFHp+RRHXkHfCHVp6en/V3xo4QRIlDLtRvQhDH7xnqxGKRm7CmAVhiOQfAX7LzHoJZmQ9pHnnnsb8VJvVZWFgX1fpjZQ1WtFXHQLvRrWv+2t5Z2UaljlofHltT56Nv6SB4Z8Tp4ayhqmKdKqRKz/KwiTfYQKsacYS+I7zShKRpl8LdVXNTQfFRfnVshZAGyqh0qxxbBeuxGHXH5N04nXlAPvT0EadGHRyisdxecc38X3OhkLfeBlGw+jUPq5PLrMfkndKhCH9pYtAshP6D2f2HCKS3BqcBTY8ap+2bO/ViFBGej82nfX0hwNpoOzpqRKN8oEItkCSVom1AioqFLOomcLkk7a9saUB1JIVgDAerf01v1+/eXNo3/h5PnZqUUGJ/9als7iJlQQiE5jVm6VCDmTAXHhCjdUUVguMoj9dBY6XUcrJa25zkwWPoZQPiquVwS3DdzIWWCbwoAzjY5GKVVHM3oY9EKx3Sj1nG0ospBf1IjnNR0MDhrFQspE2NWnu/M0nj2EC/m1qsi6XLts6dtOSrVQBemVdrd6pwiiQjcWbbR8viE9KeTuo8SqBnNr5IPDC824dr+TfQC6F7F7PbyqigIN4U8VfBqKZckRQqBwWUSM7cfqK2VhW6hNeet1cXIf0yz5lIBHcPCtpfLBaS9PWfxbc20XL3L5FMG2T8JPm9ynrcmCn4XLVfrp99tBbbOLPZYefeaOFSQ8S8uM4giWGzJwkdFyqCChUtDqABUikn7FLCTn0xBype5uQLkOKIdFKdG1jkTlTQkaMzyGw/YKV8ZILuKM7X0Ug6iDbfGW7G0cFIyDT91E7e7MNbj1v8IP01rvEy3K/4L/NTLU8hTouug+W/t+l5Hke61LYni39G2Hx0g/R1uvFvaxjDupglUIv/NcGGZk+AHci2ZL9XvXAfgd1YE32ARA+cAV5DafrciorksFc/orIA4EzsQzxR05Xth44raeh+1ejCPyE1b5A6mS/E/wjCRP/FFtRLzXjEi4diUIXndCKC5Szk3pQ9YEnm6B4nKv8uMRPg+3m5y8OJn+VfIDsSzzSLMghmhDtIlYb5srsnOTnSUWqaz4WB07q9lOhuOBpMd2Hk8g5umxjxZHL/BQdU2afRmLqQtC9QjpLJquIVxixQVNOMuri7hQqlrtp11Z2Gbd5JS9ie/lLIImjGfim033tuUUh3uD+p52M0hL8OtlkWvxlHOwYd3SZCfws+EIiboDMZLExcNVxtiuDm8BilxEBvciI9aU5erK/qaGEbxbd4EN+dcwAS01m6xAGiDcWEof2u3W3DH8x4qz4vlxWu2x3XZ3e+EaLKI7H/nn7wzrPE+SiaOEfh3d8zcgfoSFlhYUco9B50K8gipqHhbILu0TH6Y9UOm++tYVIc/6ytm8TGZu5cCEWA9FiKqPf8yVptbwpo9RIU1fBUFvpYKqR4yCpkvGC3I0WD2Uqp73IFlSwKQBc4IZKqnBsHH0Nw8APHrEBz+ruN/GLBhXBEtIl3/owica1WmmDjIGs04M7mhZaleWR9oGk42tDMHp8jtujLqA5MW51XTKcp3niKdIfwrozvwpKlsXrmREc+Q5SSp1tXPqV9PILBWvWEimyyabTLqh/MnJIfRN1mqp/xBYh7JJEYaIyEdwyXcbqP1YxQlYopvSucD7tPA5WaE3HLMiV71WNRBsYLmz6ynnW0wt63kMIKo3788xmBA6jEHnBY08AhD+kp+p/tE6IIaIfxifAXThosoAkXxTE5Gzrnpf0oeHl2M6pav6JK1o9RSn5/1z6f+Wurzs8G4gUNNJYfVufU9o1tfCSx2YhGaQ9RICCZihJjn38pT1YmmiMqmRPMR3OhNpeUM11DPg0X6SBnTOMvXJ8HlhgX515pwQUyxJaGJILrYYhEtmPHzY0r6CGYEJKbZDdS9C25TUkVJkTP9WAGxk+m5/eBVuS9k3IupmS4oByAdeFE5IL4irItq47HzHE3K+Z0EV1KzIHoBj2HQQ/egIKns0TJHJE9XpNA2/hLbWptvuG5GxpDls74nTEQiYkGbae/oBOPq5VvLRLZpJ8q05U6VadWqM5eibBulWNZQBbYVubO3YBrl0uV6AmCL3NFyVzsvMEV2eaTXFWQ4jVL1EIK9MTni+TqeCSErk62VUzbHHjhjNDod+memhupteArvIyO1S4WE5qMuqVZH2IascxsLYCWU3sv9tWTi1T5flM9weqruzrsfN/zP1XBFw3+YDQulo119EKuHuKO5hRW0FR4pJpieDgZj/8DYUH06ftFBA6yTe9KeH/pDmOMVn0Wvit5GRKmqn+ktUNVeSQ7HXnSoC0Vdxx8GrD8cTWqEAesPx6J62fmWwar5X88fxYAOiyWeCNTJYCCGK0x2Xu36YvEU6FkhyOGax9/jOThGMdYdTo3mMAPHGaITsKVCPAL6F+FbnqjpQbCMIOc9DPSPKEtlOgsVdZtqKyIjUxlbwZEaWg1GZ6ORd3oyqD7WvP+930Z5zD4A/OxHg6t1fniq/zgIB7bbJ/xl+GrvnMjuqFkW8ONwo/4WlZjcwtp9g6ou5hMo1K+Z1exCRbrxj0y/T4MmDjLXe8uh2xlrtGSs8UWplD6lOKGZFqs0B5euwlqk0rihDsywLjr/Ds2/Q3j1+qXaWJHm4QKN8eFeRW63cjEatJqWRQdfEq9HHmBdNcfuOo0ABO/n23m8BGEfk0ymMbiEpklkfCZPSEQDmq8fzfrkAV9RK4A1gYfZJk8X8bz3LngX/OX/uiH//frl01//7cvPwe/J/96ejc5OptPg7PzspD/pwe/xSX8UnE2GJ6dT8rsFi6It7OwO0w/nbdvmHfxN0LNPIgJodjTVKukZxFgYqCi6VjQee7FjGriH5ayBAAvaXUMtt8Rd6wWEeiLHcUEjixn3kpBXID6l53iTxL9uuLIBXQSCbNGcAhb6dG2fwUZpbUzI+s7EmeFA7xnNdaAifwv7FOfMZGoDlnBLBPjDV8HD52UqdH+IWQKiT4b0jeSH3DWImhAEK+Oik/mJoBVV2gW0+XufRVJ1s2sCf9QWVNVbfTAoW6kwIJsfRWs49KC7wj2+sAPaQ0/EJ9f53B4ihlrLfFFlsH7zGa0zgXaBWDe8u81D700shPACFjekdEScmRb8DsYth5Id0pRLPIuj2e4h/E5aUpbZ4pmNlkxRxS4kExgxsyqHsE72IeIvacyWiydjfqMGZ37kop/RYDA4G0z9WXRS/bzflEV/fvUVQdEJk+tZjCRhr4F91PgAm9PcS+5wQ5JRHo61cfBVHFZXBhRMEUXIrpF5K3oV0gst1h4lBpX8Q6tEb1QNyF7K8K8tqhNbUE94aydtdC72ek/o3BCa2SJSS0JKDdTus3SzArwGwYloF4zeB1F9TD1HLZMA5q7KaXVyYDbZCgwgxQO5DJPNHYSbovFiHZl3eQoYUqMXzMJVeBtT91ZAg7p/qzNerCUyCy6Sp+bCWSnYVaeedyJi2rJ3Hx6icBH/QwKvrN+SXrUkyGU9wGUqvE6y9Fhfp2F/MvT31IXq02nbAuQ4mS025G4o+qaRwy7vxTS7KXm3ivvLJ4IY7hSEwq29NQ/hlusGOa/XkksfE1PeW2+hneD3yCSX4K6lMVpalNkGuy9oAPtqv2iR28F7VP2rCY20Z9YXRZVOFphSSzZGwykUB96z+WG7G8oXGyQBRAW7T+J/KLeC2HDY+upAsMdKHYyHff98LVB9MDrbljrYhwmmwcLiqmI8+7qrRf0U7AYaPSR+Ss+cfZHMZdrwd/Kv50+AKEb25KqY+4IZlwdB3dzgKX9IHxNgqbVb2XdgFtkLQSSyQ8nygMk8Z+XCRIaNvUsXi5Ss5v59EMlb3qNIvkdRfI+F15/RUv4DAon3ZEZcyLPZU994bmCujdM+sBq8N2iSr9MsvCdYLYWagCrEF6iq8zd6evgjxF2Aiqbn3gbkpPqYfG7gGifA9NymMR9NggE1jVGnc6dGLHIq+7RjUffZZcqiQaPOovYQVIoyLzIWqfv1UWuu/dwYaL2wRHBoXlIk1+ToXqnmzuN7U5g/JatFclg97zcQurHRJeNVjOjUZSf8R4JGPmpDgQvyMlytWKyGLiLr67PYkQfvyC12jAtUarUTuKx2ArfVTlCw2jnpzG9aCIMrKn6KvkdGoAqFpBa0yDueEa0eeJkEoUYGig7VKUD10citHq/1Wtfw00jQTugyrfwCfhpes4Qa/UAH1H1ngUTlX+3KkIbHrkq/6RX5m/GBULlm5jb6ktDPevWN2SfWHaehP5G7YvYoiGtagjeypqw1KozEwGHMmgPDmjIn1P8jNeZzzcl3+lmvLgqsqRifa5tKVPOCtOgze1z3xxfqs3AmB9EeShHKJbSoCsqQQCJCeY8cKrDEQMUagcHcZhyFRiI5GppmBc71PMgJYG3VUHP/gQJrnrz0kdpVSTsLlJ8rEEDHyN0NJmfDU+8kQbT6YLoFd2cTdzy9wJ9zgkl1TrlhlgIWKs2LuWHqWLpFkN3C0O7ebZKZMNdsTrGVsgb6wo2Ku1u8ddSpaxnYPihzIuW8oQDFY0bY99ly+AgdEOz4glfJFwi8zIWFJzuJp3NsSiu3mbh5txoorjDymEbFhFBuRrwhGiqTfsUec9qG4sRYmZprScdP/ONiJnN77I/k2XKOHPF8xY5xgzZC9nuQXfsxcUKEn3VNnNRhPHAjp8RW0XIrp0LetEqLp8iW3EJP9tcmJk+1OnZZPRU7QYnIIzZ6Gg9H/fHAn3gk1c9Px22rBvZk9GRtL8iW3VZP9omvJTfHV71r4TmzOYYp2+c+zpl4XCyOhd1B4BFKo9x1gxUfgp2XvXQskFCTve0I26MXeHPE3dl1HW2k7E583ImPX6z4eL9miCUveTE6q+ONFfQ1j3bEg5oi4YjjBI2DpKGtQtZn3rXMTSq05cUM1poPrRyG9cIE0mjX4SI3g8iK2ZcFXo2dgWSpoE5zLnXAQa73CV1fUpL0z1ymFThct8iyzT7pSNygUBj/Rc7aJRzQkVt4jgfn08nE30oKqk/PtmWF9mjhWUYZozY2zmuuW9y8cPvO/eNjb4vwKkVdwUosLkhJXLbfeNPaTtGqG8Qv2nXacAx05LhneDrS5SqVYhhSfTzZAvccBNqpNilHDBn34Snth7J36ilty3Gkz3RRGNvDmC0D2Ii3NLorJ6/NX9qJ/42S53cJKmihbdWCVD8hMninp3LBaLSQ70los4+SnJtOR8OJPzk3nY5PmwSb0Pfm2WNCIlpHPDCkudfBTfGjFYYB6bk6XCTSaMcxI3Xo7zV0pLl0ZwhJ685tbZ1+OAb4BeuSmlb4nUC9nZCZYh+2j5cpd7RhsMxC+04NofuXG/fl2MNlFi5/63EzOwv8IzVsQjU3d/Fv0Zw+aVeXOnR+hO98LFJiA+eDCo/Hw1laWhygGMmoYQLGIQFE+/8FaNVQyz9KaKJF+JjDlLPofrNwpNklk/xONjfNzAn+O/1WMTfWELy2MphGsgHjl7Kcq1i8za8Y+m19RDuuZmHUOkE1Cxh/JxE1i+9KUIinWToVI5Zm4BtMs3p15YEj9aWUd1Zz+XsIo7kdKLYMoflcsGtPp1dkEvcrQ9giDJvxHHiEY+PmiZQFIp2HcUaZfPLnIpxFNQQUhqWhxbmKDnQ7Q8QzREU/w7jbJoHVUP67agRnkDW8N6dg5rgND/uDwaiG4SGpfjbchXhmXxHXkM0ut0DEpSt1JQj7NkVELwZuj+gCUV2jxOL6DyIAXZWEzSFY6UwUX4FsQIgP2anwlhDs005R+R0QxkNjKD7r373N8PTeUAayY7Cbh7yrQafuLwxeOdKuCIWH4VZHPLwSNKyC4gHl5hkCr4peO34zqXF/cFbDTGrcbxQm1/vRfo5geFVvtZdK5NVZTaHauf1iEm8kYjO6XtjDMKTCudQiFinpo36aCbMvLN1E2Zk8Cb66JkNRoGBOqPSVnnNuPGsmqzCx3tHju8lgVMcsdLI9o3o4qK42kttvSgvvR+MZjLVc5hWhg+TzMrvAEl04d+zkpmyDlmwpDK2kBK3kq5R5cJfjiNdmFMYcX65ZAD5lCcw/GHnS92cVjM0GeeOUwaxIHqflp5YaMuZhbocerLIilvX0OeSotS5a9UgDQ0/H56Ohf1IjUn08GG5huuvc6UOPy4luem0qGC526dqFZq/BI3mtNXUsG03WDmF7qIOQcM9hS7dS09dzoMa2eWdiy4cm/tT4fpb7V+MXf2tXevV8kUfdrNqEVJKdOV/6i2CWpXn+lkXJ1qKc0FPAIuYIPywtGgavHUS/kfGolonUIdOEsE/Dk+HJ5CSwEmiWOEQQnEXDnd0V41QIdsDcGobWxTcbv28VCBjfgJcIewzqDaBNeLunFdBYICqMYmpBgWywFsNLBQrqRP9d/vFXalWpLJ680vnkXUzj9mMav4wgbweQAFsji4Q1WjFdgZNXen1Js4PtsmZ3KaV3lFJai8Py5zzCo7Bs8uIZu9Qx3W9km4DSYhFQURdGkx5KuOCKClmk/NuiaZG5/roJyQWFR07N80/imz1FyREygnCZbhi5p6QnQmiihpK2t4JG+C2fv5+nm1vK4MrxIWzIl7vPTH6OTcaWsaMxF606dtxFAtBf1dpqKYlriL327xRfyS2j2zrTmV5cDFYl3momFcMzpn30ZK2PVFA2OZuOB/75VUn1s1HLcrJ96FV2IDBRJ6Fl53WjSsvKEZNtn0u1wJZceytJmdjqX97Cj4FF055u7zNdmwWhWnLDjYd+wF5UWrUnhDxMvU6ZqQyYDnu2qG0abeR83+nQLT3uphlAR+60Re58DmlEr8VBKPnKJoMQN6J6ayq+peiwUsP3ubTmsSr4Tsen/bG/gu90POg3iAtWucvae3WVg4XDklyx+Y9Zumyk5AtFD8Ed62JLRV/5Ken0fP67fQhqvordxIjW8iZ1gFKt4zsQ1Z5c8nbaJdmNrdgzC3an1xOAR2XgRegbQu8XtgVKUI/tg1662634lJYrWUn5ywP+Il1jUKefdwvua0KvVkCcVXl5QM/pujC4i5J21Nshguewi2XI7Dtd97PpunlU7O313CKNekMdt9288ww0PQProrhOv93pt0U6MeOGm0nFine2TK9tX1K4gObrJKQPwCIU9dvLKklB1eRt1ba9gDpq7cJiaqi0e6ZtGJqLtFet8EZwpsJyxeg2hRnvRtGtYdoqGPkHfIk088AdjG+niTXzSlhpOn0ingaeQ2MR3eoo9f0WW+8YuTX5uCKfC4We7NvFxU1P+K3SFflQQRPL0lbogRTQKvTG1PpLQjATYOR2X1SMKdouaOaChFkOkDvGcWNO3ibqLW3swSK9bzpeQsgMMgoBW5jFi6ca45cB2SCnMGBnFr3lBXS9UY5DPoL0fuwCmn2GiVq3yC0LayevMCitqOzrFjiBRbwO5izDIKdKRFYWTqAYkF9nIXmG0QGDdUQgTx6tJzXyJod+efeqa/0srwjsGbMyj+/oFVzLJ4UyFiF5G9ek9i94bpbeG1HbsliREuwmBismf9PDuJuewdX2DB6Is1teli14ZC/4d7MEWaSGZT6oj/qmiGFZMdPo2ECYiTKsIUvFgzdciTK94e0Tz96DtPzh6S0vxNvOUnfbD2l526c4WsyRdn+F73gTsu/rDI7d9+g6XK4MeF6qMrjpKwuuWbTeZIQXL7T7xgscjSgDjzVinD3SKE6+k5OQZrGxqivtK3ryt9AIEsyRA75T1J2pUdK9H12WWK9OX7g36yhvHUNT46gKxWAjdSJuGvXZTx1xrJZR4+lwMvG3jBpPR5NJuxrGfVhGta5jqmVDYiibjsIsqobgt5nSpxwKxXovDhSf0goTMa3Ci1l8ZyTWGYl1JGHrJOFXAZiDsCErnQ0WDKmwrdtakamDUmlG9rW86rHakQ1Gw37f345sMBoNmwQSqtzpA80fU77pnQFZjW0+BAuyqv1EQ91WXPw6cKk2IjOr7t+wQ61+O8sO1Y9tT2aVRDUtLRjAPGD60mBZAKGRQKJo6oLsAO9I19P1AvKoUPn6bbp+6ExdurAOSZcsqzN76cxejjusQ5EjBhIHsYFZVbI5XYyHLsbDocR4kKfV0pgrZr2JyryEUvJVg3fSrH1Ls/YX2tubCW6q4qySWjUTduFKzq+eHPOxyr9Gg7M6gVJJ9emgZfnXPtScOxCE1NKDmGKOo9B01uHe/UFw6NEf2l51p9jrFHsdKdQ+KaTbkB+Gcq9qRpiCz3RUaE3LZyU9qFT1mblCXpK+bzIZT89H/lZdk7NTTT3YLHHIsen8PE5Lp/irud8Hofzz2ViPZJfN1YCVOU9NtVWh+gGosExQbKnHwlK6aFotNPXwrpzuDWj778vL3hLXZuRt+d+7joD1vdNQHoKGUmzK9urJQsr7mtAqtO/izXfx5jvFZBuKSfuSG2oV7NqWqSQL9xTPCYm743uRXR4rsJWRhVXU0UQWV7QLNWQRvxV1kKVTeQ79YyUo/N3v6+seS1dfE7j11Y46BWirHs1T20j/6EkUddHmD0rEdhjJhHendfSRom0hgdNZ75rCuKPXQp5N+ucDfy3k2WQwGe5AKrcXTeQupTL1dJI1E/Ueil6yLv9fGxYHr6PcBQQ6RWWnqOzopCZ0kvHz+YkhY3iE4rkoaA0Xcb5m26bJmKWqWQum1rPFoD16JaXvcxJFcxBQko/vIPISxP95EpSQkovKI6EYD1mm+HTWmVJr28LU4jpgMFgLrS82U4Vg4gpz1i/WHpjGdBmB+OCeEYHpbLbJKO8xAzYOfokYSMsw2dyFszX7JTk8Q49aYEWOkjibjIbDM3/ibDIaDRuE2kfO7XPqR4GgQg0n4FRQNac4SLOHmEUo0msBYcZ1oiBq9SIxyheczBYbMsnttINXvBc/FWGcFxZPEQIsjs/H7Ai7mKzJVkLlcsg8hPlF8vG3aLaBiV9KwuhLAw+3n0IWnlD0ptNZLiLFutXBA+tDV1IxiYUhtAeppGyiRjkJboogpIdptVo8iVBuBFFEFM28I1V+3ZCG8CPbLOBqZ+mSqaIKnUuVP8Ew2E7JZdc/rgrs/ttzLdHgce5S2S7sDtIEsxMokHfAxZTKCjvhTvlCVmIQW95hLLyIQLb2mnauWjayxOG7NBW2DUiYQgcCIhoGNFvkcK8DAtVo1yAoJMXdAQhqm0zJk2A03PlpsKQuO4NHndRDAhSyza6hoEJ+7Wz9ndHCK/IL/saZM1+ZjGK3nJ6WuSssMvy65WIK0G/eg05RCAMggiiTAKgN/Ca0AFLBdhJ8TfM8BiNBJuQBbcF7IyzuMqTxecNkFvWAF12QXnuBiA76xILMxr85tJOqJ5OdFB/N0K9yJCM4o/qq1+ZT0Wr+iX/Bopg+ITFMzZpiDXJc/luP1Q28823EzC0fH6LEALVSVubRd7J3C7EpnMWwTpMjRvbRmBcoGxD75CorknoBvYsKT+Q8kaMbZQkS6tmmVOkmUU0wBIEG2o4KD1JmrVbYC+PM5Gt+CKsGobIVkNbcgv1JFs3WC9ieh2i+gdx3ILxYZ+HsF1e03PkmK9hmXIpvBbjxAuQwvSnp2yl0lP35Ch1zROo4V7NtTdSoeK09Cx0t5hBnzCR3ZWhc40R8p6ANkyf6dsazzSLMBIIF3JlqeD7Mf3HoXQusHBnsRMNW1wVW71iFdMOzQY10mMOzYX/StoxuZZQ2y4HZhNWHe8Zlu4gghR4tijPD7D5ao7IWcvDksSNve5uig+0lgSZYb9LnA6obYvK+arc1cW/CybOD9AC1lztRTiqoFMkJucc3VeQEejLou54BGUkfMLAvle83WPgxkkCoY8IiYaJ6JYhN6xi0JuTLbbR+jDgxKAkKjHgJ14RlyvTMMBeE8eafzEXRr8EPhFIPLngVnUQJ7wiqLnR2R8Va5f3ROs4uPybzQocR/VbeHdTROyMw/TFdLNJHrTdgH+/ER7O7H4CyTmR5cGEGNFlxHgUEhIsFPfCSlRDsy0qV2X0DfZZtaMwPUYu+gvaMrxJkgJ9ZzoyK7mHuHkN8AmnDBbZ3P6cBkKgZh2j5JiaiMsFeCXIg3ZucpB/DbBG7JxGxYt9piOoNJqJgYR46CxJlp88XDsXTqUOhMLwJA2wCtRZPR0eJf9nkR9rCgfRYd4U5sDaMzbl9Mgm/yqHcPEFhGVsxB8gqWuMSpLpgz0yCqddwGWWKSnlDz2erluqvSOZpYwFu4mKJgLyR3FrGUdut8FeVjtVb+nw8rcFWQPXpeFu2olLh1b5AOzYUXPbmBaxYWZiXVDX8ot0y4W+GIJms5X3wAbKd5Uz+I2VInaC8JUG5EDAjppzH57YkwAx+pNa+6I5j9EOZT4Uyv6LV4zV1C4MceXzKMbV+YX3Oaz1Co3cC4vr5egdCAVXAXWSe/SFCZ4Fayv0OrCt+p7x5KOejTMnko8NBxASn1CJDi88ilqk9FD/iVWo8E6NGz8RoF8/EeHzeP594W4hBdf1V8X4m0G3bWWCFn/wDK5DtKe6lYbMvriVjdNY80ERpszpqs+pYCkbN7Xz2b1rw2f9PsfC/+fjrN9QguqHwEgFQW3QkZmALjozvGNtiJjZllamyC81qqkcSNcUTLCo9moUYqa4yFGO5g/VnraQCmjMTaYUkCcXLF6mjT5Y31Ch7TLNfCGuRAz9gTBHRlxfcVF0zqXQt1RQl2ADFyDjFYrLJhODCuPGWKIC9eQ5WPyl7pgiaePYdFGkwmU6mI3/SYDKdDkY7Jg126c3HpQXylLj2U9pPEzqgsvLTSW1iYPeee4dNBuzUZe+FEACv1bGt/qMlPv4creER/8DSy+8jqqRzJshjBdBi1jUEKIZERqreHlPNP48culDHQlqDhA3neN401ypWbaYAZKTNdlY7WsZ3PBkOajC+48m4gdmFc9OBRLcxHN+ZHxogt0u+qbStM4qkcxMZYyANgOnbVno0fOJGprigxnzOoce8iWUEB6UbpbvZe/L18SGePVSuU/zpFYfKLZpCVtzMxEaumTd3rNpBs+5o3c4jfgjynbJF6lIe2xdm28P/UoKrVVIm7T3Ie+Mk/Q4w4onNSBWwdSw9Z7VfXkWNBX5v8LGzmmf9837/3PsxhurD85Yf43K2o2V2w+s5LkSO8X3CqRKpAsPrnVPDfnCQhI2jj0dY9Ph3DdmOcs/78XgGCYAH2HQZgA+UuyejY2Z3ycwCAjucd1PyNvabqQTh7NUU6oi230+Bl3yeTu6wc5zP5vRs2q/xbE7PT8+e6dk8FCK/8JLWoPT5OXpFuLv+OoS/W3EBN08uW6MbFvrTuIGHxYvoJ/uw8OpeNFzffC/YsSLS0+nZmb8wkFSfnvVbRKQHxXuYxi8aU+CFLhXVk29Wq5Qgb7L9NG4+C9HEM7MEX5LFE42UQ9MixHdBEn6P79lux8pk+GQrCVTZA7VnRkKHlc5NVIG1kz51rESbrIT+kd+fvT14yFzQZ85T0RWSS6QMs7kfHMRuSLNSDJijTx821tE+d8PTwaTGczfsj0YtPnfFCIEXH9LFghU2DBMImy26aMos5G7mAD1plHyi/gK1ninkmB8UF4WuFQtjXdqie6jKLTgVxGwrTsPD5MY3nojeo8ukkxtUmmiLOjcwC5dcyZm1KYCzuGi6eBL3BdIRZsIkJiewp94HhgXiIr1vOBx4l5JBojwPs5iM6Ts8WTjqeKgP8CPZaSe4aWEZuOGcYNPOTwKnHe0yTAoxZAvLBtqPet7CkWEo6BaSlC1ilnSFO5/M7aC1wr0tyk0X4jWhY/IYHfeZwd8qcbJ3rrwKe9cjViRhh/gteiNkb3rl+E1Sx8PhpIZJ6nh4toXAs8ZD/ZzcZNnOooqp0qPQvdMdQ9kGQ4mYez07jnaZnBXkpOu0rpQUtSTTEe9N+oK8Aif90aCO6X9/1MQ4Etmuziew8wnsfAI7n8DOJ/A4fAJLUPghvP7l2tLnogKO3zxzeDYe1rAzGZ6dj3ZKDjyHHyA7HV5egOVVOx/AzgewY02fhzX9C3mULxakufrr2d8hOTL66iTpWuX4pLaPn6Lv5AANg+i7EQ3NeHiYvokuR3tt/iK/HunLMhkMz/v+hjdQfdBAoCd3RAVq34Hv3W2J7x3dP8381XS1M3fXFWRLpVF/G3wIYX9p9P+gv5UFvoRNCetNr3djtpvnWShNXqYggDDac8lo3z6xGG1o7ZMu5NrecpMsQVd0H90AbsVfXlYhWOs1zHNASjbAvgGKTuS69Luxi2d0HZO5r8PlSn/PbuTHwhsmSuyD+EhO+n2UAHcGZmv2s9V7wyTXMHVS4y0Me7DZL0qi1AXOMHUWt18vQh1Kc5DXKc2sJLZfxTcbHP+2ieeRSOLGbtT3KFjQt5XMMF6CMSIkuRDzpWhJ5ih91J/SwkxEshl9Jh/Et8JM6ClYBPdZulkBjteIGxoXPSwdrS59o960/VE61rvaOs0T0FH0BzTkB57Fnid9krmwWih9pMtbjpRU6k/qhOMh1aen01ZIpUOQyT9iO6k3lmkNjORlaLOOTniJOcxMbfBOSIXurW7prf4Emb6l1IFWUnd4tmbo/77Ogx4m5puqzr9KvUYATui2RZS/D/7Z7w16w3/9MdByrenFn9LHXvA5mv//7V1bc9vGkv4rqPPipIqWeb94nxTZ2aOsnXgt5+TsVu0DREISEwjgIUgpStWpyo/Yl63a/XP5Jds99xkMgAFIECSDvMQCB5hbT/fXl+lebh873l+X9w//PCwq0LjVHhFCY7b5IrFSkuO/WCGDTMkQZa2mbuTKgwmnbrSf9nrT/rgEXuhNh4Na8UKdRnta2b0QJeTiguMPiXKTfUo9T8VbSJE2hctlghJau3RNdunmebE7B67Gdgt47ckz2OFsVIbBDmeTehWyna6LbjK8YteicgbyD2V32f3OJEvUdkwLmYXToo0X2DG7B0qda5nW4It67dwHFU/5MulkBVG24GlFThMi5wroCbV97Y9GBA7vfN/2wTmflClj+A+nKl26g2GJlGjQfDyoKF341jTrHOX7VeAlVff78I5SvlRAIuuDChB9iQLsXivmmrZ6yoUqObfm/cBintLmZPUA20im9QefuZ1XQAyNBFp770HtvdWAR8Oeygw5V0Ie2XGIlngg+2Vk2kYN+58y2p4oZpn04T/365nYfDTeF2ZpWCQbG+0qncu6Je1zPxoPbY5ELnDSVl2QVn63ftpWbh9KbhMmeyTCWzL8ImZkF9vMBERKq3cwr4ZPrZZIoetgvl3TSxzrbcg519yP8CukADkcayoNLaoZs+opSbTNhLQ/5cqOUxX/vcG46x6hhM2nw1rF/zL56C+CH1cVc0o9wsvedlWQNYlmjKJ5DVHqP/q/wELCa05Cju64Vnx6ByBAVuGo0QCdbuFl6vz3T9xBW4vQI3zs8zbU5N0NPiQsLDepEXkXOQyGJpPRYniyHhubvZmwcdc3P3jTcbfn0TmTN339a1ZTuuSzGFeNvGr95IfmLD5LbkzGtWTtiieGDchgFIbORWve2GXzxDpuLi3Mkb5jz4tHxr+ghbmXXmP+FfsoyavmfXDCInjW8+K0YgUH0ftCcAdNGoV0RDFrIDqpHY006kZ34cCVmaOrsz2HTboijlP3xU8w1mlcAnpMB93BXqFHE15lNzpK+ZiLqeB8AqAcJ9x6pRv3Sh9JkGqBca283WsnNp4ZQZXX+GStx6NpGR4OzWejffHwo2LfZRj3n4hlt8z6aJh183ZAd+sflfQZrju9EbuHQdRhXXvtYKEUIMTkIfUc/uVHisaTzatP2rg3GM7K+PYGoz0D7IMEuzqgamIJ1sosWsjtCKOTDmALzQhScjGIpq2gf6ky6eZil+xcR4tzZvbNYtppjZtW4yaaCNPGTZJIoYJx02p3E4dXT5iOfhyY4zz01+j6wY0D5hcuvFc3QlTgR195z+gRwBUnAuaVHOIrkl8uXN5HVMrE8N01zR1FTN/IuvvuaSNguOZyvGczy09fT2RYXavxrZSQ1uUIWHd7X4xztHMej3WzvE3TwZDp5+rABfbL8zBa9mf9Mv7S/mywZ3/pQS8SlbF8O4EsTcVqGG01bz9wtPmeuKE3w0rQWnOPzEBwFHKrlMgqa64tZaU9dUk17PZL5B6C5oPhjoG9Dd/SNHcum6GeGyttmWgzTHTl3y4RmRh/NsRAefcZrFO/8mAnK54hmbIeQmT4jyQIaf2wu+0GFxPZ1MpPqJacWLkvI1CxJGk2y386Uf466/d6Q/cE69C8r2TNLcVfP5KCBcYGZ9filK/UW5VTKaagbCeazcySnClicOBTn3jdCud5izfqnbZSUGPvk37PY8edJy3eqHfSSlD7/nea1Qe5xPIg7rutvlXzjhsVTva+Ah9ZyRLnyfMX6p23rM6y9xm3V4BOHHkK6V0H5JSZSEwL8Q8yR0mGmRj/umWGYp7sT6A/oPknCjnkDn5G3oZWcZ8DgwvvU5wky9sw4D4kfx28RcDIshJ24GiIHIQd7x9bYp/qwIph6gvokIDex+WvgAesNZnElxRYJJMeGuWMRE9KYyUHotaaDUVp+e/sidpKjFNpdy2eab2zOYh+2d/KCdCu2Dw/BJG21LxAKpY+eiLJFNmmMO3MqLyU2GsBS3ozCUKyTHe/gcKr7DWzcHLLzcac6Vvy5nzJjZ3A+0RLgiUZPObb+0QW5UJb0G0EZAbr4d+GRqXB1Lexoq9snN2Bdw//iMy7Z3G0YCmd5MPtBmb9G7szJXGM/+QvQ76KSLic76s/6NNgvxTOQbSj1wskc3FZqsTcAB94cgI0SoQxzQVuWJ3hi/FajdEXI6JxIvN5sNqQ8bCTYu5OulNvl15JQ0wzj5tJTggsw4O/AP20aCybeGOrw51sSS1r8i1UZ+iQFZr22A0Q1lDsQMdTaY+8K6lXE9/2atw+02jlDQ/yJPcqB2ki7qTM9bNq1f9h9nfLBd7i+BZYSLzWzrr4zWM/mp1/1LV9+TEhAXj/sRffksLN2naR3bWOK8eb/cXmwP2izzcRTmVhkmIcz6NFDZNgZ0eyyzgCzXm80yhW29twmTwEi3fwVEshzH/wyC+2EemObELASCRKBjJlzHh8RGdI3edSsmF3m5NpGWjE8mQ1T+iL+JPVVACMMCFxeLA4T2jL3MA5WYM4wCPMkkgLKaXKMaQcWeZRvCJDAngPHdwp4LISuaYHoSQsolfgxA1g5YWU/Sr1nVM1Y3Wng567mwCbjytEcD8LOsmtDltPVVjTWGVVYFMb6nylt9g8V3sUH6t/mG2Ry4nnS5+I0hebz8NWV40CzsNkV23uZ2i5q7YQZ2DAqzbx1o53pHY87jlXdW4Fq7Zmu9ZsV7/ZTqK+63cqOagIGn7JUbkM3G43GbTGwdY42BoHW+PgSRkHxRUXzRxXuAr7sglC+/11nmkKzB2CcZslAim0nD/kmWpyLIF/PlOgvBdg/NmIETA3Qe+by1uYFpzKN95l5C3ZMs61ZEoy9AxJAgngLoyf4TGDeXAoQSjhCksTXbAQcX6EYnJqDmiJejUccvIpfGfDfk/JqlBowhv2+1WSMMAMQPeA+d4w+6hvKzvAcaNoXUfQr+InWPF+hNmW/WAquco7DLSWsmy5Tbq6Vat40hKSaTMV6fiQUjXrXrUZC+uU04x3sGUVz1hyylpnrNmj3PZ5NwuWw17rdqtap89NUU4zr263Kp609OjUOd3WYuWwSJ+ZMHa+IwC8aalrAH9jj1KVg7IAAPuGdq2ZQUDxE4tJXwAioHoh+8UGoDptTumc2r+4jqa5hMChkvY5/M5FkbUsyzBmM4HZDV4249ZejFl2hZbn6LTlCU0vjkhDvbzzfoni5ygv/Wjm3RaRh9T1ektiud+yUMfC9t9a+nlvwRuZelv6sGarb47KW2mdiHfdjErEe8+4kKNrPPAuCWRg4NWm9Wi6jhGr8HN8Cyu6CNa5SpBYj5QSxH852ds4o1mvhA7UH3f7k11u46T9e1frYOMHi2/X8WMlr94VnaHHPuAQx2AktZe+PGWfHWMYdFo90N3NVB72jjH8Tl7cguQrlRKxo3UhF/I++MlltcRDl0XF0uTQc0qlEfOHCYWd99NWF1CDcCVZKaX6BuPLamGiiNvwYgMsaMCSlcelueojv2tncW+drElpOpmMS5iUptNBb6/sNJqHW9jt3YofXLOvuFVA0CMhaPov2/up2srcN+lia6B+0xuqr+bGwrGmu4XE5SV2MXy4OGHlerQlOMRlgkIpz65Mqs3ynWp9rWmiiqGAnF5uVth9tjKuwWVHZeuDzHWv+9q0yGSQpzl5aZo8pNvAVKPlt9yjDixxDhaN2t/Ab5Hp9k5BQiKaQGKsEF7RwHqSrE1pmFwYijamR5sHZkiD/nEKW0K0VoACtw2DRcfDrfQ3+DeRP8GvwXxLIvMtenWh+vaJSmkcyZvv4tvP/E7CoVGH0nc27CA/g5gFuA4LFG3vfIxCp5WPWck85dixNLVFgAJ/165iMJr6Tnl+ophiMJ5NlQwIRZhiMOl296qhaax4lxwJrqzYABOmQ0rd6j2oacbk3ikKfZ3zE6rMvqZYKGS0qWot652qVb7UM+XvgUu5TxtbH3rqXgSd7mP+wNh+QH6YO13eqL5ZCr68pzlx8fHO3/hZJhX8bd9mFfxmSuxUmoTwZV+CWPPDhl3ePhnEPjZHeKzz53Ugx/b+5qX5pAv27MDu6/1Nkruf8+d3ECf1/ibVeqTruIzQOjjzHJw/c4mqrM53XAa6++wVSSMkqJ58XFVc8C7jCwl2pkeGGlvFix10W2MLmKcPTTBsmiTvBD3J5vKi7sc1a4l+hAjtAUD4wFgBssBPAS5vYo8O2F/QbkppO1jEbrWe27iI7LgIWFGgAd0njjScbGzu8GvYEzxqomrBRrfmqHuTZiDP/nJDu5XPYKwLnRust1FktoLztQoDVLa1exe35Bxozx6CUH+QbOEARQuj2TyM8W7DHo02iESbNNwI5G1IOGIJUwlVE98Bk+tceV8E0lCzgt0EUqOmGvXkYUSEn2WtIT+eqMlmOBmOhxNnkw00n/QruIEc9aU64FxqGxHQCfud5nT+2bKpWUjoswafYMxvPThDqzihZmHB31p42F6xLYVqT010Z0pu82Z+efGdmT16X7mqlTt49Oc681UH0T1MKiD+Axrct1QD6+jNQgW7VLkxlCGpPyyTTZOSGvu3SOpLneOG0CqrIqCW2fpnTeMwdAY4Sst4QYgQcTTKSpHcmuYOQgm/TjzhNBMBJpkCHkd2qgJ+Nhz3Swh4aF4l+4/pTztschyVIIR4x8AyfDEt2nE729wXjdltarhKYNneNiK+pMGoHmtJxm4cymRSsvvWblK5Wp4KPYy/G4kpVfrPSle4kk2ccIdm8ElkkgvFkokRqTRTmx4woux/KjJfGcaJgoxRrzfpulfKgObTUcXID3NbrUDjk7ai9WCOVGh7XiS7SmmVYtmLwdVnGTtUYx1hFWVZk4wpM3We3A0LNqsxcWRWZICL34MmHmBjbHFja9A5b4NOe0f1zBB5mplpTPpg0HxP46jzYqsqp3e+y0rJO+VrJPRdzdlorNefwd+ogp9G9IiawsQZmiLaQnZ5PfH1lNJw4qHiw+moO3FPSg7Ne/1RNY3hCKBz1jVYvom5t2CFKaO04uBklIVGDdpljRgKZ22InJtj1hfY0W7VhTY88MytvakwqMNZeit23Wpk2RoZX80UbOWSpI2Ty8StnwNEX8o/GwKs2HUGXGV7gS0yTN7J9pZFTFDaxtuepD4kHM7bbYJ0mGiEzs3gmByFfIYS+XaFwbr8BZapgWQSFxIU275ILEwHpd5BsqBebHSqVvJBfzBzx7zQfDTsV8W8uCa5l+zYpn/zUh5OvGP0cvtSaC1O76nGzFQ6koZ0IMv4mRqWbwMu2pjqBNxUJxggApDThMlKiUAOXw5Q+Yi4BMUubOaVj9RDRLPX2wmiGKfvIAGOy0RLVMEWBVcC1QSRCfthGS7UFjRlAM9zsSmBvPHt97jm5hzph5NLWv+kwlVN+u2EgBqkh6goYwCbrE/OKXXXUVJZy+L2GpWQWa9W4QtyC5/kP0fORvsTVSbIy4EPglSjphbIn3vNYyZdWifAYSEnEZuYT8ZAnFfsObHaZptzdZRJTjuabpkwdtcKYDabK7qq5kg+wE8eX/FKowmVL7gPib7AoLURMkWHCvu/kHfj07YK8StwQP82RL63ALQ8l8jNHO0Dq1ZxGwR4MQtwEx2xArjCJO4wsWKMgfYSJGYnfqoL9fMd/MdDvL1/ENfHGESkuV9EbCdpT7lZhvJCYA8oH9tE110oDqE/mOt0tV2vaWVK/NmygxcekTnAEkKCCcnU2Usi4t8EJn/8/j+w7cs7aPoyD+1VJYJfV8t0GtL34qmd1t5pTgwsMKI7MSQGiGIvjGGHSEHE4MmPSoRClYjS+6Kshy3Hr8Rjlso+jyt/eR/p1YOu2FMgA2tnJFIYerh+l8iSK/SVxHI3vngYYbzRR/CB0KBr5/C6U7/yDBGCorFDMShhxI6Kh8ZfhgZTpzKKmppYCh5UVbePgVIhlQxAeBtYUjOSQ0nJC6RAoWVgP0C3mOhHX4lv8FGJtSCfCM5jOfgHZb4nfW34NXSlwkSJlWLmw/NYKgEL9BUSSRaK1kVJmGCsxh5WgvkdyL3j6lMEuLd8XG70K9XvxMO8JGAgKLE4CiaFCjZMryWW3CXqw+QLKJqBSTMLSaQsCJIMbh7J5ofpn0PeUGa1tHM1kM5b/96AMuyZdTPYj2Jsm5TJKN6CIonLKGw4VYJFU5YyolE2aC6TGm2+KYPqkdRUIQ1oPgDf6D602TM8WgCb/aEktyOGpj7ZWGpz6pB/+xFinuV68Rr1rxfDoUzvrAZJgpsE9HAHpG43i2SYzugETtWANhqNSziN4b9J1TDTHDvHoW05zMBVZNGh7arYdWzKbNqfehmR1bjeOQcXqQfPjHaZTtbg8TZYLAw2Tg/RhXd9R27nUqMzY4ALmwmQ9kN1FWneWcpyfIjsib0HeuAraznD8IasR2Vji0aOsv16Oa178SvmifTDg+0JDWNQcigHbAR0K75Kr9rXTC/BxdvEmKVZvKJFDKtbpe2tQgMZzb2SWysnUGpHvbO2d7GlrMXspXRO5YEKRa5TJGMzYeyTE3h1sAKjoxTlpGBZalF0yHxt6XSREXtW93n0GjyQu6+rGf1hWVlrLIhRnZhn8F3aX7dZuITMlr5QOn3u2sr4FiloraLEQr6UVsTu7mi6ToykSDb+40rTx/ivxHhEfy4OlLUaCukcn/3kDZIG/y4hmCiWD2RHuB4I+5YLi2qn0U/Gy+tAJmhhaaFtLRXqSy+gs/2LtrcuIjMnllvBQAQTr9lYYBZvvM3ajxKf3E7nAT1IK2wRORnxZeuwU6P3jy2sz/exEuV1Oc3t3KBOl3Z/67uk/S7i+NgBJUONNsq1P7JoMdNqciJ20+c0yVLGTNx4kkrZcDAduid9huazXq+2qIZDK2c6Py5W0lLZhcsqa8eEJoGI1IYHAZCUCeQLdbEK2iw+BWtW7ZzFN6VlcKLI5xS/jOfUx0GNbcpJtYgxEY6poaGEZyCzSH8jYOHCGeDoCkkh2PEe1fZWVMmz42QH6GDimtScKywdlXLE/Enw5a90XFh/gGNBKvG2EWguGKrn/RK8PDPvlmhjXSwqSdUVoZEp1jmvTNrwWYUhjBZZytRxmaZAddIJb8EwipD79thHf5EKQaR+Yu0ZUHQqyjG+TYL1kz1YkS9AFnnQxShBDWJFtOAsFZI1sPEMJ6mzkKBJ+xR1FaBR/ckPkYvD+OFNspRrDNiuYsbmF5cx11JTOZZycyuVSqlEUrTuM5+SkU7phLMoTbqjqTPEgcazQb9SDiVrovwDJVBi2y/DLQn7YvlU2pRJ7dX3Nuqtvfp+OteTkN1bEpgfLh3VXgZwplWcVeBEZF4TyEkKW3v1bcX2w5M6kchwcSWGON0FzCLe++J73Uo6/AvvUikXJmzhJGDAvE8qq8bZkvmfIqYajwazrjuqwuZKwdITLxemK5YMZLHiCg6SmNWi/CxvVeVOTmlX3+xYMUr1qhfaChTJLCQqBsTIKpb8tBAvgzCQgXxm9+aTiovEjzjQMMzESgCsWg5vUFf+cXrAV7ybxFpQhp7lMnWbcrf/oMWbjD3faXoiZNBhegeq4bTP6WmlmVx28MClnPY5Vx4f6zDNg1R02ufcWkX3VGNfjKrYfx7Nt041VFX3NFMvO/sL6Qa58D7FSbKUWfdRcX7rSXUV0+EIHbXjMcW04wltlGTx51roeSm+zwKH6lFBPynY0RIOZISs2LUHJfD8L7ld/y1990ft/ynjHpAxCOMqUOGYrGaSJIV09XW5SaNO2/pcokb3j22Qkb3Hgl33B1wVDFiyStnGZmf4CYmMrOAyYatHPlHmYmGGXcO1P5F0o4QhY70Eqtd9UJ/4M6tLjv2opnhnWrP1cgarUp6+/PeO/ZJ1/c+gWv0WIHUmkdRuG4Z4V8xKwlrwjsWZtxvjYFWCOVC8keIkDPzE9P4hgwpD4+lJZEihfB/gg3aZjz0qYln8uqiadARe9O8DXkeVslRKhSwVosde0WoTZo3q8zYMLCPz1vg8ndAG3t+yQcW5Y8Ip0ONPEgvAOlEEksgXqRhn49jV1ahrtY2ZznS92h5bpSu9DAlQD6NUjLPrr5mKs9X+JX8/VUtYfzIelLCEQfPZrLp/sdAeUocORkOhLHuaX47NaOxk9xHza6TI/Jc4J4IsY/5z/TIGCwijv6dDxhgoUYCIvH7qtkBUAWLQKYcclBVi75zI2hgqXuu5bj3XbRW+tgrfgarwCaym5KptKA5e5sk19WGuvIrA04XI6obhX3S7lLgguy9Tz3WbinInz08Vlc2Gg5F7URtoPpxVTtdnzWesZqjmK3noBNWk34L81JSQqqSnLoh3qzM3dbp+jwQgZWfr/XAHggSPyJpfbSoVNPeDgHIuma0rE4OrJzdt4sos91MmzfUxOq1rmmqLJVss2UZBtlGQB46CrNE18OWIXQMae/bO1ouUwtrp9IfkN0vqdhaOWClzu6x896f1a5TT+Pgfjah8Wi3FQp1PKHUIVTWdTuy6d6k/kO9IlO0BXRCXPBCDRqbpm8/8M6eqFI6ns9nIXSkcz7rTWTWlMKsqplSPbuRaHlYt5JuYqxcKglFVpR0r/BxOI1apOKd0UVsWtNUKWq2g1QpO/m5UCuo1ckGq4ihO85YU7CSbaQqx3wiwVRayK4pFC9yLgftd/Kz5/unD0HjaCJJPjcIK6Z9ZSyMTjcud/4xXIxghxcwZDeZ452NuTWyUbn2iOH86HQ6UGJsinA/Nh4NhNZxv32cV9NKM1ckngR8qZQJgX/EkDMkBwAzfpveTBlmwT7FQC/k5Hp7B0ySl33euNJRalu+BLtP6wOWVoOkf7rBJJY3AOBqlV0VN2UeAMc+dkHPGqq/ElTiABeshGx7RqgTFfKX60rAzkkra/ODveHz+6juenMzpsbdfWJgSWRCOqVXFueKZaZXLVrlsw5fcwpdkvKSpZcpKH1m6phwozwuL/84EPxbV099g2t3Up/2Mj1C9keA3AEErtMgRaEOTLdnfSQxNFVQEVGmdu1QLZlCNB1NzMX2ClhLZrP35L7Wibim9jgN/G2LXEYlLqSaTpeFePvrRy+tN/Br/7yFghLXePAfMoZaFy4sBt9LhqWLvwbg3dg+8gub97mxP2FvuMXKGBmqm5lOQEqOXBy+VN3CU+0CaRwyslNmqGIvLFI618jHWXtCnTUVh301I7Hv5axURrTgXl14VZBd8UkYoUwOz/3YdP+4w/zv6+k4rwC7x7W0N/ixYchEQk1s0f0mDJf6L96UILMn7c/J7SvbNhHuR8/aS1CmRNbuymvlpeCZ7B7mkDAArK8ETLnnJa6CPkCASS6bWDbGyKyL4ckMt66mpk6feN1id8ZI10Yydd3g9yfzYHbnSkv890ibzk+/JPUv9g4Hl7qX5OWyjfgxW+dsYE70qX0O97I4/1D/3Dbo4IvG7d/kv2tdW7Lo/3jQKQ3IshIGeZwJYyd/MbyMOXW8jxshJKwJhzBFfR5YOcNTKixmfx7E7dPEBE4lc2vbu+9hDYL5mK5q/iRFvDDA7spBj9iZH8Xt/HS6zBxHQn12HwZtXGIhcC53ojJXIoz7XdUhTp7oKqe71NbANoNTkSe//ZdUi+SvfkjcyWCP9XGoM9B2q3AGckx/7i0NXmRdhUv06XYqhF2FkI3G33TKLunU9DjSPTefTALCp+3HcSaL7HHBq9mUaN3xbSg0Ub52sL2Y6nvZK+GKmk9507/pglgJU/6VpZ7JYFlqS7bS0u3aI8C9rgR79VSXl5yO8l6n4XN+5eRK8ZLtaxeuN2/HCAXYcP0zgpTj3S1kqQC1e5ayttmZtF1Vkr9dOFefly0WdV06NNpZ8SIKMnth86hayeF6PTcAKg1t5wyo5i6oPQWGIxJTNIrDM0tJKmQMHm0AZkcucBycpbke98XTiLm5HvcloXIv59TRsjpogsBkey1hqW8uTwu7RYpdVvwYNivnVa1Trk1YghvHfP37/X+zgj9//T9mFtzZBsImzRvEl3nkMm7hwBLWw/2PVs1IHf1ddi5zPqgqXdrjp3bJSMuDkda/xCJ67CwNoPh3sSRigPyFPDByD5qXucTn1S6esGj10J6h/lV9AElRl6GBBWRWsFb2tprUfUYus6zgEq3DKOmpVxIOGJ8kDUbOiJU54UwcVKKIRuKep98zG3RJhJ9B8VFfId52iLTdWNykTwWyk/NnFguUe8X1swfD0wFi+VxgKXy4K/Ahr2NQZ9P6O37MqnLFoWfOk5c2vgwb7cxR80Fi0gnPvGIZGgzZ2CkDD2TdvBnJcDmnwyY9jKQs629D+Fpm3of0uof17hO/HZR9L8cFKVjHCfUqZwjR+5Yj/T97mNel3uyUcINB8bw6QPHnXmL1L3VQHI5dBM7sCnyOya9HzU2jRErinU/ixqlEEaRzRys7WqnUAq9bxRA5oilEZ61Z90QJU03MTkqccITAZTYbDEgJyNJn0D+QUOoLYgDRjLxsVIBXnP7VTYr9c6/gA/X5c3ZLcyiN7wwnpzrlOHuP3x8NBifwu0Hxvxv6j9WundtcV7Jf3ZbeIs0WcDrz7uHj27ry6FIeWYUeXRU3IJTbGNzxAGTyXXn4aGgeGf+psHpj8xL2y3nQ47I4me2LzTbD3nRxVLeNuGXcW4/4cJPF2PT+86s87tvHcW7w8Pt94hOpoVdEQPVP0Dfo48b7Cor1YVFx4LjqG7wHTWAOzWsLfMjOQ8jCM1SZA5uSB4gnvmAUHOzIPp/ZJ8ZR8lR67jpazk7+/IQn71ePJnsH0tuHma4V18yUqZIf9UX84c79JR5pXSKxSUa/j07hCR1BjdEZ6r0BsxH1lkBz3aaUSJNtdX4LCyN+2Haa/FO/zYNQdz5zFHjafdEfNbHRjCM86isobL4HYIShAhWVFR77b7w7dSQGbV6li1wQsuLSiAc+/jbc0BiNjj2rBC/zjZo4UTlnl0smpYCGdh4RMh2VcEbXMyRStaVi+KB9MFbgUWbjpGpHMbtTTnmCOBNo8ZQnHTBksp5wt0Zwxtmv22D68TXp4bBXokGAg24h7/NXe4JkPotDo7B19uoelSFgOBPo9PjcO90A5gWeL5dNysSUUSH9O9MGT3CUsBkK6DyhGvLCnlWiRp1VaNC4odpARGdLh/CFpGUE16A777nIKW8/OTU6VMqG2Ku1ujOVmBfvghzLj68E5S2oEFtZCinfQdsqxxTmD4AlIItHAj4jUQfscrBYezeje+y1Yx68XSzi6CaW9VbwkXCAKtMdwdAKytZtnvX3y4K9I+N0GCFF/J4nD5cK7D2I+Ms44sJqGT/gfHBBS+eENyxoL/+xgzROQlUBJnOLhn4g4fPjoy2Y519Kb3qRmXcII2a9khOzXYYQENXraGwxLaN3T3lDGk1U6w5iya82WhpYsDF940UJS3ju1thfe+79ffvz04b3X8378/s3V+28vr754V1dfbt56X+AgIJz6mh8+ZedVjsaCRekDAo7m5IDqz32+qla2wQulKDe96ZPUFCMviLaPKKYIjfqYTR12+1EAatYfGzNDsqJz7/3F/YX3r5/+3vF++rcvHe/iwjqem8+0UqTeOT4lNS8xiJmtxOfgDnAzIkQRaLtmxWSWMvKWQMOYEC4mcl6LlxJKl7Bhyj6tOHZcKC9lDdPfbh5ShTTJSOUvNvaiNzEHK39gayw1lrx5iK8seNZ/7MZWnRPZ83uOg0QM85tLOFQH58jYqQ3fRTQGmdyL40Ctg8cAWMjqgf4FVBjG9wTC3a/j7QqPn6BIsQoY03zhXW80jw3BbfMAmVUiIqA5fsPaOwmBc6xiFU3Xpj1BJs54aQLHwQcZ/Rsw+uTC+xgDQPsQPAEsHXh324jWbfHi+Xy7ViO8cX4XHpID1sBSvz33V/7tEstfke+rk5Z8n33JpzHb22RLCphKSoavJ9r1eVzpEvy8h/y86311/f7KG/f74+HrHkxt8XVZDt9761HxT+byhWxODNv2onL33oBz966DrW3Yn4xG7rY2aD6uGC18RSjE9Cc9i1/Ke5RE7bGfJAXaQazkbpiFlVMuL9lF3xTYjO6t6y0Qus3iMsiF990Wy+HGtNwikTdIcB6QEEnXGHsP0NKtluQNkOMlKlQ5JkoL85FUdXAWJLu2M6JA/E7ZkV7TCY8fpW1y5Mi/lLTzxM4Ur7yQMATiqS662kGrtql90itzNG3rHcmnS5kcHt1nlBGMeeANEl4pNtpiAknA74sO5sSlYpEOFsb0ktUyIuCBFlYLvYf4Obu1xl3kIp4Jj5kMJ+MSPGYyrJKFAw+LyV1wj3bgKzf09TIMhd76YXmb1X08YX7yicryKxDlB2coSt8WjvJJRRmEYGkyWJ/dDwvjZzTxCIYheQQMhtUpl4VBGMiheGNIPpfGHsgzbv0NMAB5fvFIMsAT6EBBHeCZHObhdNIvcZih+XRPgMGNVBny+wDHsQlqVbq3E6yGekWlQk7CFsJNSlMukKidcIHPwf5uAlfaVcd6JuQ7GM7KkO9g1ATxouWxQeLF7rPCBFU1jmMboEWQhfHjCq3/CfEepKorYzXy5Zr5qXxul6eWP1Czom28TdTvE32dGvLpvQOf3dp+QmsQ6PVxFD/iO0DKMIgsysVhngnljvvdElER0Lw3PBztIrQ4vAmaQ76U/RBR2B7sHRLBpaweREOxmTEMywfuv2n9oHoJ59aSRaN9kY4d5cAyeorDJ2qBRFNFSH8CevfvA3J48NsxzPpx+RuNgSSIVVivqUVFWLDJ8NlHdaMNLw9NwZNhV9GFAoPE53CeZrNuGa1kNutV0EqETU7RSpiFoapWwoxPZbQSYv9jLJnpRCesj4jXGmE4csAp64bwpNMzTIKj2EkyQqYsxgrjkNGG56Iz9EupDP1+BZUhM8+MC0VRs3MjsEvp20JVN6pBXDOR52u6IrriEfaLENqedF+uQnSYFowtFQSXqVhcarZ9Kpx50JhqhSXWP22SlrbkMUGIS5Re9360/I3eRwlCMlshxfxIOgeSQFuu9Wu6WuIVtChGtqNJ69zA12TMChsfjlassI/3Fpbo7NRFpjKXMznP0xJpdWnziiUuxakoe5T/M25A/Vf6bo/yOR9lnPd5HOVefzRzP8m9/vhwKmUj0jhDDP9ITuiDj5oT6HWveVwDOxW478LTvAx4JDIolvcPq+2G/DZXf+EETKjxzmavAzJXCO/Hs5Ed3Ul/UMLhDM1HvUPJDkqpDXg5eMcWyvtJNw7z4IQ4Cl/UMJXnB1oBlMa+34XBr0sW9iCS4G1JZB3nuyLmwbBgmNdqz8l1MRqVQS3QenxYysMVaoj2BHu2Uh81EyH9qRJWN/AqIjZaEOmvhOWgYU3DBmiLumX8j9OuvGKgVb8VPbC+6eUOVLLvIxLMHW3E5YfVdr2KE1kCEhDONkksBZBkuMgZEPZgMijjYIfms/3wVBHCw+TTTgE8TD8qHb7DY6x5tjq5tSds4+KL3Qg7yPT/yPVGIB+9iCNZzA3UrbmQG55SezDulTg8OaOhyN/2ZaI1kNftWlAaU5lM4JxU8umwjEY+HY6rhdgU0jL+gRw3eaNdVzk4Iacvy6S8RPSCCA3lxXuuPlGCQbaQwG+mR4fwna0v743Q5izaNPAjBqrkT0ix5FPiTZE4hTQC3qcS4gfeig7WuzGtvhZuBcwqEczqG1Awgsi/DUG7IGW6lI7p1Irppz+bdIfOWWNJc4Xe9Cj/UCx8OvS8tkV3W3OZguOTNuR00TT6ICb3KUzB9tFfscBvSetf/PvDX/uH77/Fji3U/R/xlmSCBIDFot1BfK4oDcEbyN3utmtUGJQ4Z7T/wC7cx+vlb4H3Em/RRkR69Ui3CtVit/lkenl5A1u18em1wQtgZr8Agf5jG6xfcPeoLL0Acg88vkKLeJ5cPC7n6ziJ7zYX8O03QfR6m7zxf9uugzdsLK/JWN48xM+vNzH8Grze+C403ht0+yViP/rd4WDYy6DxR3/9C0BiG4HTn3CVWSWa5eMqFLyBW7oI8CUIA8QQgFdl3X1t0WVS8Ve34TZ4hY1frYPFKzwM8CHOc1h4rH//CtAxkDv1PMvBMOtFFPPzc7cN6bWSP37/b/YqfkVF1T8jDIITiWKaRuECBPsK4zduyb+/djhTt3EcQoduh4pdvLOuK70CI5b1l+DlNX208pfr1LreYwYhwhHwDV/cCeRrOQd5u371Vl1U8Yiu7g84WV/vllFYBzO54+nywyQWagzJhqXsPi7cfRSzbed7Q763d170z/8H0dy6fei2BwA=
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: neo4j-seed
+  namespace: cloud
+data:
+  seed_graph.py: |
+    #!/usr/bin/env python3
+    # Loads the Station NodeSet2 file and the ISA-95 Thing Models into Neo4j. Uses
+    # only the Python standard library so no pip install is needed on the device.
+    # Everything is MERGEd, so running it again updates the graph in place.
+    import base64
+    import gzip
+    import json
+    import os
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+    import xml.etree.ElementTree as ET
+
+    URL = os.environ["NEO4J_URL"].rstrip("/") + "/db/neo4j/query/v2"
+    AUTH = base64.b64encode(f"neo4j:{os.environ['NEO4J_PASSWORD']}".encode()).decode()
+    MODELS = os.environ.get("MODELS_DIR", "/models")
+    UA_BASE = "http://opcfoundation.org/UA/"
+    UANODESET = "{http://opcfoundation.org/UA/2011/03/UANodeSet.xsd}"
+
+    # Names of the base-namespace nodes a NodeSet2 file typically points at. The base
+    # nodeset itself (thousands of nodes) is deliberately not loaded.
+    BASE_NODES = {
+        "i=58": "BaseObjectType", "i=61": "FolderType", "i=62": "BaseVariableType",
+        "i=63": "BaseDataVariableType", "i=68": "PropertyType", "i=84": "Root",
+        "i=85": "Objects", "i=2041": "BaseEventType", "i=2253": "Server",
+    }
+    MODELLING_RULES = {
+        "i=78": "Mandatory", "i=80": "Optional", "i=83": "ExposesItsArray",
+        "i=11508": "OptionalPlaceholder", "i=11510": "MandatoryPlaceholder",
+    }
+    # Unique keys. The metadata ingestion relies on these for its MERGE lookups too.
+    KEYS = {
+        "UANode": "nodeId", "InformationModel": "modelUri",
+        "ThingModel": "id", "ThingProperty": "id",
+        "Publisher": "id", "UAServer": "applicationUri", "DataSetWriter": "id",
+        "DataSetField": "id", "HierarchyScope": "id", "Equipment": "id",
+        "EquipmentClass": "id", "EquipmentProperty": "id",
+    }
+
+
+    def cypher(statement, **parameters):
+        body = json.dumps({"statement": statement, "parameters": parameters}).encode()
+        request = urllib.request.Request(URL, data=body, method="POST", headers={
+            "Authorization": f"Basic {AUTH}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        for attempt in range(1, 6):
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    return json.load(response)["data"]["values"]
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode(errors="replace")
+                # Telegraf writes at the same time, so a deadlock is possible.
+                if "TransientError" not in detail and exc.code < 500:
+                    sys.exit(f"Neo4j rejected the statement ({exc.code}): {detail}\n{statement}")
+            except OSError as exc:
+                detail = str(exc)
+            print(f"Attempt {attempt} failed, retrying: {detail}")
+            time.sleep(5 * attempt)
+        sys.exit("Giving up on Neo4j.")
+
+
+    def wait_for_neo4j():
+        for _ in range(120):
+            try:
+                with urllib.request.urlopen(os.environ["NEO4J_URL"], timeout=5):
+                    return
+            except OSError:
+                print("Waiting for Neo4j ...")
+                time.sleep(5)
+        sys.exit("Neo4j did not become available.")
+
+
+    def import_nodeset(path):
+        root = ET.parse(path).getroot()
+        uris = [UA_BASE] + [u.text.strip() for u in root.iterfind(f"{UANODESET}NamespaceUris/{UANODESET}Uri")]
+        aliases = {a.get("Alias"): a.text.strip() for a in root.iterfind(f"{UANODESET}Aliases/{UANODESET}Alias")}
+        names = {v: k for k, v in aliases.items()}
+
+        # "ns=1;i=5" only has a meaning inside this file. Use the namespace URI form
+        # that the metadata messages use, so that both refer to the same node.
+        def expand(node_id):
+            node_id = aliases.get(node_id, node_id).strip()
+            if node_id.startswith("ns="):
+                index, _, identifier = node_id[3:].partition(";")
+                return f"nsu={uris[int(index)]};{identifier}" if index != "0" else identifier
+            return node_id
+
+        def namespace(node_id):
+            return node_id[4:].split(";", 1)[0] if node_id.startswith("nsu=") else UA_BASE
+
+        def child_text(element, tag):
+            child = element.find(UANODESET + tag)
+            return child.text.strip() if child is not None and child.text else None
+
+        models = [{"uri": UA_BASE, "name": "UA", "version": None, "published": None, "requires": []}]
+        for model in root.iterfind(f"{UANODESET}Models/{UANODESET}Model"):
+            uri = model.get("ModelUri")
+            models.append({
+                "uri": uri, "name": uri.rstrip("/").rsplit("/", 1)[-1],
+                "version": model.get("Version"), "published": model.get("PublicationDate"),
+                "requires": [r.get("ModelUri") for r in model.iterfind(UANODESET + "RequiredModel")],
+            })
+        cypher("""
+            UNWIND $models AS m
+            MERGE (model:InformationModel {modelUri: m.uri})
+              SET model.name = m.name, model.version = coalesce(m.version, model.version),
+                  model.publicationDate = coalesce(m.published, model.publicationDate)
+            WITH m, model UNWIND m.requires AS uri
+            MERGE (required:InformationModel {modelUri: uri})
+            MERGE (model)-[:REQUIRES]->(required)""", models=models)
+
+        nodes, references = {}, {}
+        for element in root:
+            node_class = element.tag.removeprefix(UANODESET)
+            if not element.get("NodeId") or not node_class.startswith("UA"):
+                continue
+            node_id = expand(element.get("NodeId"))
+            node = {
+                "nodeId": node_id, "namespace": namespace(node_id), "label": node_class,
+                "name": child_text(element, "DisplayName") or element.get("BrowseName"),
+                "browseName": element.get("BrowseName"),
+                "description": child_text(element, "Description"),
+                "modellingRule": None, "dataType": None,
+            }
+            if node_class in ("UAVariable", "UAVariableType"):
+                data_type = element.get("DataType", "i=24")
+                node["dataType"] = names.get(data_type, data_type)
+            nodes[node_id] = node
+            for reference in element.iterfind(f"{UANODESET}References/{UANODESET}Reference"):
+                kind = reference.get("ReferenceType")
+                kind = names.get(kind, kind)
+                target = expand(reference.text)
+                if kind == "HasModellingRule":
+                    node["modellingRule"] = MODELLING_RULES.get(target, target)
+                    continue
+                # Store every reference once, in its forward direction.
+                forward = reference.get("IsForward", "true").lower() != "false"
+                key = (node_id, kind, target) if forward else (target, kind, node_id)
+                references[key] = {"from": key[0], "type": key[1], "to": key[2]}
+
+        stubs = [
+            {"nodeId": n, "namespace": namespace(n), "name": BASE_NODES.get(n, n)}
+            for n in sorted({n for r in references.values() for n in (r["from"], r["to"])} - nodes.keys())
+        ]
+        cypher("""
+            UNWIND $nodes AS n
+            MERGE (node:UANode {nodeId: n.nodeId})
+              SET node.name = n.name, node.browseName = n.browseName, node.description = n.description,
+                  node.dataType = n.dataType, node.modellingRule = n.modellingRule,
+                  node.source = 'nodeset', node:$(n.label)
+            MERGE (model:InformationModel {modelUri: n.namespace})
+            MERGE (node)-[:IN_NAMESPACE]->(model)""", nodes=list(nodes.values()))
+        cypher("""
+            UNWIND $nodes AS n
+            MERGE (node:UANode {nodeId: n.nodeId})
+              SET node.name = n.name, node.source = coalesce(node.source, 'reference')
+            MERGE (model:InformationModel {modelUri: n.namespace})
+            MERGE (node)-[:IN_NAMESPACE]->(model)""", nodes=stubs)
+        cypher("""
+            UNWIND $references AS r
+            MATCH (source:UANode {nodeId: r.from}), (target:UANode {nodeId: r.to})
+            MERGE (source)-[:$(r.type)]->(target)""", references=list(references.values()))
+        print(f"{os.path.basename(path)}: {len(nodes)} nodes, {len(references)} references, "
+              f"{len(stubs)} referenced nodes from other namespaces.")
+
+
+    def import_thing_models(path):
+        with gzip.open(path, "rt", encoding="utf-8") as archive:
+            documents = json.load(archive)
+
+        # Some links spell the target's id with different capitalisation.
+        ids = {document["@id"].lower(): document["@id"] for document in documents.values()}
+        models, properties, links = [], [], []
+        for file, document in documents.items():
+            model_id = document["@id"]
+            models.append({
+                "id": model_id, "name": model_id.rsplit(":", 1)[-1].split(";")[0],
+                "title": document.get("title"), "description": document.get("description"),
+                "comment": document.get("$comment"), "file": file,
+            })
+            for name, definition in document.get("properties", {}).items():
+                properties.append({
+                    "id": f"{model_id}#{name}", "model": model_id, "name": name,
+                    "title": definition.get("title"), "description": definition.get("description"),
+                    "type": definition.get("type"), "format": definition.get("format"),
+                })
+            for link in document.get("links", []):
+                # tm:extends -> extends, tm:submodel -> submodel, dtdl:workUnit -> workUnit
+                links.append({
+                    "from": model_id, "to": ids.get(link["href"].lower(), link["href"]), "type": link["rel"].split(":", 1)[-1],
+                    "name": link.get("dtdl:name") or "",
+                })
+
+        cypher("""
+            UNWIND $models AS m
+            MERGE (model:ThingModel {id: m.id}) SET model += m""", models=models)
+        cypher("""
+            UNWIND $properties AS p
+            MATCH (model:ThingModel {id: p.model})
+            MERGE (property:ThingProperty {id: p.id})
+              SET property.name = p.name, property.title = p.title, property.description = p.description,
+                  property.type = p.type, property.format = p.format
+            MERGE (model)-[:HAS_PROPERTY]->(property)""", properties=properties)
+        # A link to a model that the ontology does not contain stays visible as a stub.
+        cypher("""
+            UNWIND $links AS l
+            MATCH (source:ThingModel {id: l.from})
+            MERGE (target:ThingModel {id: l.to})
+              ON CREATE SET target.name = split(split(l.to, ':')[-1], ';')[0], target.unresolved = true
+            MERGE (source)-[:$(l.type) {name: l.name}]->(target)""", links=links)
+        print(f"{os.path.basename(path)}: {len(models)} Thing Models, {len(properties)} properties, {len(links)} links.")
+
+
+    wait_for_neo4j()
+    for label, key in KEYS.items():
+        cypher(f"CREATE CONSTRAINT {label}_{key} IF NOT EXISTS FOR (n:{label}) REQUIRE n.{key} IS UNIQUE")
+    cypher("CREATE INDEX DataSetWriter_dataSetWriterId IF NOT EXISTS FOR (n:DataSetWriter) ON (n.dataSetWriterId)")
+    import_nodeset(os.path.join(MODELS, "Station.NodeSet2.xml"))
+    import_thing_models(os.path.join(MODELS, "isa95-wot.json.gz"))
+    print("Graph seeded.")
+---
+# Runs once per deployment. It can be repeated at any time without duplicating
+# anything:
+#   kubectl delete job neo4j-seed -n cloud --ignore-not-found
+#   (then apply this file again as described in the README)
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: neo4j-seed
+  namespace: cloud
+spec:
+  backoffLimit: 5
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: neo4j-seed
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: seed
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/app/seed_graph.py"]
+          env:
+            - name: NEO4J_URL
+              value: "http://neo4j.cloud.svc.cluster.local:7474"
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: neo4j-auth
+                  key: NEO4J_PASSWORD
+          volumeMounts:
+            - name: script
+              mountPath: /app
+            - name: models
+              mountPath: /models
+      volumes:
+        - name: script
+          configMap:
+            name: neo4j-seed
+        - name: models
+          configMap:
+            name: neo4j-seed-models
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -708,12 +1984,13 @@ metadata:
   namespace: cloud
 spec:
   replicas: 1
-  # Both mqtt_consumer inputs use a FIXED client_id (telegraf-mqtt-data /
-  # telegraf-mqtt-metadata). MQTT allows only one session per client id, so the
-  # broker disconnects the older client the moment a second one connects with
-  # the same id. The default RollingUpdate strategy starts the replacement pod
-  # BEFORE terminating the old one, so during every rollout two pods fight over
-  # the same two client ids and each kicks the other off in a loop - visible as
+  # The mqtt_consumer inputs use FIXED client_ids (telegraf-mqtt-data,
+  # telegraf-mqtt-metadata, telegraf-mqtt-metadata-graph). MQTT allows only one
+  # session per client id, so the broker disconnects the older client the moment
+  # a second one connects with the same id. The default RollingUpdate strategy
+  # starts the replacement pod BEFORE terminating the old one, so during every
+  # rollout two pods fight over the same client ids and each kicks the other off
+  # in a loop - visible as
   #   Connected [ssl://mosquitto...] / Error in plugin: connection lost: EOF
   # repeating every few seconds, with no data reaching InfluxDB.
   # Recreate terminates the old pod first, so the ids are never contended.
@@ -749,6 +2026,11 @@ spec:
                 secretKeyRef:
                   name: influxdb-auth
                   key: INFLUX_TOKEN
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: neo4j-auth
+                  key: NEO4J_PASSWORD
           volumeMounts:
             - name: telegraf-conf
               mountPath: /etc/telegraf
@@ -776,6 +2058,8 @@ spec:
             items:
               - key: telegraf.conf
                 path: telegraf.conf
+              - key: opcua_graph.star
+                path: opcua_graph.star
 ---
 apiVersion: v1
 kind: ServiceAccount

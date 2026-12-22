@@ -49,6 +49,7 @@ OPC Foundation Cloud Initiative Open-Source Reference Solution
 - [UA Data Processor (PCF and Battery Passport)](#ua-data-processor-pcf-and-battery-passport)
 - [Browsing the Data as a Graph (i3X)](#browsing-the-data-as-a-graph-i3x)
   - [Calling the API](#calling-the-api)
+- [Exploring the Metadata as a Graph (Neo4j)](#exploring-the-metadata-as-a-graph-neo4j)
 - [Asking Questions with AI (MCP)](#asking-questions-with-ai-mcp)
   - [Checking it is running](#checking-it-is-running)
   - [Talking to it with curl](#talking-to-it-with-curl)
@@ -63,6 +64,7 @@ OPC Foundation Cloud Initiative Open-Source Reference Solution
   - [Onboarding an OPC UA Device](./tutorial-onboarding-opcua-device.md)
   - [Onboarding a Non-OPC UA Device](./tutorial-onboarding-non-opcua-device.md)
   - [Querying Data in the InfluxDB Dashboard](./tutorial-influxdb-queries.md)
+  - [Exploring the OPC UA Metadata as a Graph](./tutorial-neo4j-graph.md)
   - [Dashboards with Grafana](./tutorial-grafana-dashboards.md)
   - [Calculating OEE](./tutorial-oee.md)
   - [Importing an OPC UA Information Model](./tutorial-import-information-model.md)
@@ -123,8 +125,8 @@ You can deploy it today, on hardware you own, with no subscription fee.
 ### Zero Lock-In by Design
 
 - **100% open source.** Every component — UA Edge Translator, UA Cloud Publisher,
-  UA Cloud Commander, UA Cloud Action, Mosquitto, Telegraf, InfluxDB, Grafana,
-  Portainer — is open source. There are no subscription fees, no per-message
+  UA Cloud Commander, UA Cloud Action, Mosquitto, Telegraf, InfluxDB, Neo4j
+  (Community edition), Grafana, Portainer — is open source. There are no subscription fees, no per-message
   costs, no seat counts, and no expiring trials. Fork it, audit it, extend it.
   > You still own the total cost of ownership: the hardware and
   > the effort to operate, patch, and support the stack yourself. What you avoid is
@@ -151,7 +153,8 @@ Open standards are used *throughout* the stack, not just at the edges:
 | **OPC UA Actions** (IEC 62541-14) | The command & control request/response pattern used by Cloud Commander and Cloud Action. |
 | **OPC UA GDS Server Push** (IEC 62541-12) | Automated certificate and trust-list provisioning. |
 | **OPC UA Web API** (IEC 62541-4, OpenAPI) | The RESTful interface for building custom applications — an OpenAPI representation of the OPC UA Services. |
-| **W3C Web of Things (WoT)** (W3C Recommendation) | Thing Descriptions that declaratively map non-OPC UA assets into OPC UA. |
+| **W3C Web of Things (WoT)** (W3C Recommendation) | Thing Descriptions that declaratively map non-OPC UA assets into OPC UA, and the Thing Models that carry the ISA-95 types in the metadata graph. |
+| **ISA-95** (IEC 62264) | The equipment hierarchy and type definitions that the OPC UA metadata is linked to in Neo4j, and the hierarchy i3X exposes. |
 | **MQTT 5.0** (OASIS) | The messaging transport, with TLS and authentication. MQTT v5 features (Correlation Data, Response Topic, Message Expiry) carry the request/response correlation for OPC UA Actions. |
 | **EN 18222** (CEN/CENELEC) | Digital Product Passport data model and unique identifiers — the structure of the DPPs that UA Data Processor generates and stores in the UA Cloud Library. |
 | **EN 18223** (CEN/CENELEC) | Digital Product Passport system architecture and data exchange — how DPPs are stored and retrieved by downstream consumers (customer, recycler, regulator) over the Cloud Library's REST API. |
@@ -189,7 +192,7 @@ Kubernetes cluster (**K3s**):
 |----------|-----------|------------|
 | [`edge.yaml`](./edge.yaml) | `edge` | UA Edge Translator, UA Cloud Publisher, UA Cloud Commander |
 | [`edge.yaml`](./edge.yaml) | `munich` | Simulated production line (MES, assembly, test, packaging stations) |
-| [`cloud.yaml`](./cloud.yaml) | `cloud` | Mosquitto, Telegraf, InfluxDB, Grafana, Portainer, UA Cloud Action |
+| [`cloud.yaml`](./cloud.yaml) | `cloud` | Mosquitto, Telegraf, InfluxDB, Neo4j, Grafana, Portainer, UA Cloud Action |
 
 The **edge** part contains the components that sit next to the machines and speak
 OPC UA / industrial protocols, plus a **simulated production line** so the stack
@@ -208,7 +211,8 @@ typically run in a data center or public cloud.
 ### What the Stack Contains
 
 Together, `edge.yaml` and `cloud.yaml` deploy the following components, forming an
-end-to-end pipeline from industrial protocols to a time-series database.
+end-to-end pipeline from industrial protocols to a time-series database and a
+metadata graph.
 
 **Workloads**
 
@@ -223,6 +227,8 @@ end-to-end pipeline from industrial protocols to a time-series database.
 | **mqtt-explorer** | `cloud` | `smeagolworms4/mqtt-explorer:browser-1.0.3` | **4000 (UI)** |
 | **telegraf** | `cloud` | `telegraf:1.39-alpine` | — |
 | **influxdb** | `cloud` | `influxdb:2.9` | **8086 (UI/API)** |
+| **neo4j** | `cloud` | `neo4j:5.26.35-community` | **7474 (UI/API)**, **7687 (Bolt)** |
+| **neo4j-seed** (Job, runs once) | `cloud` | `python:3.12-slim` | — |
 | **grafana** | `cloud` | `grafana/grafana:13.1.1` | **3000 (UI)** |
 | **ua-cloudaction** | `cloud` | `ghcr.io/opcfoundation/ua-cloudaction:main` | 8082 (ClusterIP; HTTPS via ingress) |
 | **ua-cloudlibrary** | `cloud` | `ghcr.io/opcfoundation/ua-cloudlibrary:latest` | 8083 (ClusterIP; HTTPS via ingress) |
@@ -263,9 +269,16 @@ end-to-end pipeline from industrial protocols to a time-series database.
 - **telegraf** — *Telegraf* agent that consumes the MQTT PubSub messages, parses them
   with the `json_v2` parser (from the `telegraf-conf` ConfigMap), and writes them to
   InfluxDB as the `opcua_pubsub` (data) and `opcua_metadata` (metadata) measurements.
+  In parallel, it writes the metadata messages to Neo4j.
 - **influxdb** — *InfluxDB 2.x* time-series database storing the telemetry.
   Initialized with org `iot`, bucket `mqtt`, and an admin user set to your
   `IOT_USERNAME`. Includes a web UI (Data Explorer / dashboards).
+- **neo4j** — *Neo4j Community* graph database holding the OPC UA metadata, linked to
+  the OPC UA information model of the stations and to the ISA-95 models. Includes a
+  web UI, Neo4j Browser, that draws the graph. See
+  [Exploring the Metadata as a Graph (Neo4j)](#exploring-the-metadata-as-a-graph-neo4j).
+- **neo4j-seed** — a Job that loads the Station nodeset and the ISA-95 W3C WoT Thing
+  Models into Neo4j. Both are embedded in `cloud.yaml`, so it works offline.
 - **grafana** — *Grafana* dashboarding & alerting UI with a **pre-provisioned
   InfluxDB data source** (Flux, org `iot`, bucket `mqtt`) and three **pre-provisioned
   dashboards** ("Production Line OEE", "Modbus Simulator" and "UA Cloud Publisher
@@ -308,7 +321,9 @@ end-to-end pipeline from industrial protocols to a time-series database.
 |---|---|---|
 | `influxdb-auth` | Secret | Holds the `INFLUX_TOKEN` used by InfluxDB (admin), Telegraf (write), Grafana (query), and UA Cloud Action (query). Supplied at deploy time via `${INFLUX_TOKEN}`. |
 | `cloud-services-tls` | Secret | Certificate and key used by the .NET services to serve HTTPS. **Created manually before applying `cloud.yaml`** — see [Enabling TLS](#enabling-tls). |
-| `telegraf-conf` | ConfigMap | Telegraf configuration (MQTT inputs + InfluxDB output). |
+| `telegraf-conf` | ConfigMap | Telegraf configuration (MQTT inputs + InfluxDB and Neo4j outputs) and `opcua_graph.star`, the script that turns a metadata message into graph nodes. |
+| `neo4j-auth` | Secret | Password for Neo4j, used by the database, Telegraf and the seed Job. Reuses `${IOT_PASSWORD}`; the user is always `neo4j`. |
+| `neo4j-seed-models`, `neo4j-seed` | ConfigMaps | The Station nodeset and the ISA-95 Thing Models, and the script that loads them. |
 | `mosquitto-conf` | ConfigMap | Mosquitto broker configuration (TLS listener, authentication, persistence). |
 | `ua-cloudpublisher-settings` | ConfigMap | Seeds the Publisher's `settings.json` (broker connection, topics, metadata) and `persistency.json` (published nodes for the simulated line) on first start. |
 | `modbus-simulator` | ConfigMap | The Python Modbus TCP simulation server run by the simulated device. |
@@ -325,7 +340,7 @@ end-to-end pipeline from industrial protocols to a time-series database.
 > **Security note:** you choose the credentials at deployment time via the
 > `IOT_USERNAME` / `IOT_PASSWORD` variables (see *Apply the Stack Manifests*),
 > used consistently across the Edge Translator,
-> Cloud Publisher, Cloud Commander, Mosquitto, and InfluxDB for demo purposes.
+> Cloud Publisher, Cloud Commander, Mosquitto, InfluxDB, and Neo4j for demo purposes.
 > Mosquitto uses a
 > self-signed TLS certificate generated at pod startup.
 > Change these and use certificates from a trusted CA before any production or
@@ -421,8 +436,9 @@ kubectl get nodes -A
 
    ```bash
    # Choose the shared username/password used by the Edge Translator,
-   # Cloud Publisher, Mosquitto broker, and InfluxDB.
-   # NOTE: InfluxDB requires the password to be at least 8 characters.
+   # Cloud Publisher, Mosquitto broker, InfluxDB, and Neo4j (password only: its
+   # user is always "neo4j").
+   # NOTE: InfluxDB and Neo4j require the password to be at least 8 characters.
    export IOT_USERNAME="myUsername"
    export IOT_PASSWORD="ChangeMe123"
 
@@ -514,6 +530,7 @@ kubectl get nodes -A
    | i3X for InfluxDB | `https://i3x.plant.local/swagger` | `cloud` |
    | UA Cloud AI (MCP) | `https://cloudai.plant.local/mcp` (health: `/health`) | `cloud` |
    | InfluxDB | `http://<device-ip>:8086` | `cloud` |
+   | Neo4j Browser | `http://<device-ip>:7474` (user `neo4j`, your `IOT_PASSWORD`) | `cloud` |
    | Grafana | `http://<device-ip>:3000` | `cloud` |
    | MQTT Explorer | `http://<device-ip>:4000` (no authentication) | `cloud` |
    | Portainer | `https://<device-ip>:9443` (set admin password on first visit) | `cloud` |
@@ -538,6 +555,7 @@ Related OPC UA telemetry persistence paths are also mapped as `hostPath` volumes
 | Path on the Pi | Component | Contents |
 |----------------|-----------|----------|
 | `/influxdb2` | InfluxDB | Time-series telemetry, buckets, and InfluxDB config (the primary telemetry store). |
+| `/neo4j` | Neo4j | The metadata graph. It can be rebuilt: the `neo4j-seed` Job reloads the models, and the metadata is re-sent every few minutes. |
 | `/translator/settings`, `/translator/nodesets`, `/translator/pki`, `/translator/logs` | UA Edge Translator | Configuration, OPC UA nodesets, certificates, and logs. |
 | `/publisher/settings`, `/publisher/pki`, `/publisher/logs`, `/publisher/store` | UA Cloud Publisher | Configuration, certificates, logs, and the Store & Forward message store (queued messages held during broker/connectivity outages). |
 | `/commander/pki`, `/commander/logs` | UA Cloud Commander | OPC UA client certificates and logs. |
@@ -660,7 +678,7 @@ To start genuinely from scratch — new certificates, empty database, fresh admi
 accounts — also delete the host directories:
 
 ```bash
-sudo rm -rf /mosquitto /influxdb2 /portainer /grafana /cloudlib-postgres /cloudlib-dpkeys
+sudo rm -rf /mosquitto /influxdb2 /neo4j /portainer /grafana /cloudlib-postgres /cloudlib-dpkeys
 sudo rm -rf /translator /publisher /commander /productionline
 ```
 
@@ -1187,9 +1205,9 @@ kubectl delete secret edge-services-tls -n edge
 > present their own certificate, because nothing independently vouches for this
 > one. Issue certificates from your own CA for anything beyond a demonstration.
 
-> ℹ️ **Not everything is covered.** InfluxDB, Grafana, MQTT Explorer and the
+> ℹ️ **Not everything is covered.** InfluxDB, Neo4j, Grafana, MQTT Explorer and the
 > Portainer HTTP port still serve plain HTTP on the node IP, and each is
-> configured differently. Mosquitto already uses TLS on `8883`. The Edge
+> configured differently. Neo4j's Bolt port (`7687`) is unencrypted as well. Mosquitto already uses TLS on `8883`. The Edge
 > Translator's OPC UA, LoRaWAN and OCPP ports are not HTTP and so cannot go
 > through this ingress at all. See the
 > [STRIDE analysis](#security-analysis-stride) for what that leaves exposed.
@@ -1222,6 +1240,7 @@ an exercise; see
 | Service | URL | Notes |
 |---------|-----|-------|
 | **InfluxDB** | `http://<device-ip>:8086` | Time-series UI, Data Explorer, and dashboards. Log in with the `IOT_USERNAME` / `IOT_PASSWORD` you set (org `iot`, bucket `mqtt`). |
+| **Neo4j Browser** | `http://<device-ip>:7474` | Draws the OPC UA metadata, the Station nodeset and the ISA-95 models as one interactive graph. Log in as **`neo4j`** (not your `IOT_USERNAME`) with your `IOT_PASSWORD`. Your browser also needs access to port `7687`. See the [tutorial](./tutorial-neo4j-graph.md#visualizing-the-graph-with-neo4j-browser). |
 | **Grafana** | `http://<device-ip>:3000` | Dashboards & alerting. Log in with the `IOT_USERNAME` / `IOT_PASSWORD` you set. The InfluxDB data source and three dashboards (*Production Line OEE*, *Modbus Simulator*, *UA Cloud Publisher Diagnostics*) are pre-provisioned (see *Pre-Provisioned Grafana Dashboards*). |
 | **MQTT Explorer** | `http://<device-ip>:4000` | Web UI for the Mosquitto broker — browse the live topic tree, inspect the OPC UA PubSub payloads on `data/#` and `metadata`, and publish messages by hand (handy for driving UA Cloud Commander on `commands`). The broker connection is pre-provisioned — just press **Connect**; see *Inspecting the Broker with MQTT Explorer*. ⚠️ **No built-in authentication.** |
 | **Portainer** | `https://<device-ip>:9443` | Kubernetes management UI for the K3s cluster. On first access you set the admin password (see *Managing the Cluster with Portainer*). |
@@ -1630,6 +1649,35 @@ curl -s -u "$IOT_USERNAME:$IOT_PASSWORD" \
 > `I3X_OAUTH2_AUDIENCE` and `I3X_OAUTH2_ISSUER` — Basic auth over plain HTTP
 > sends credentials in the clear on every call.
 
+## Exploring the Metadata as a Graph (Neo4j)
+
+**Neo4j** runs in parallel to InfluxDB and stores what the values *mean*: which
+machine a value belongs to, where that machine is installed, and which standard
+defines it. Three sources are linked into one graph:
+
+- the **OPC UA PubSub metadata messages**, written continuously by Telegraf,
+- the **Station OPC UA information model**, linked through the NodeId, and
+- the **ISA-95 models as W3C WoT Thing Models**, linked through the ISA-95 path in
+  the server's ApplicationUri. The equipment hierarchy between the two is added
+  while the messages are written.
+
+To see it, open `http://<device-ip>:7474`, log in as `neo4j` with your
+`IOT_PASSWORD`, and run:
+
+```cypher
+MATCH path = (:Enterprise)-[:site|area|workCenter|workUnit*]->(:WorkCell)<-[:hierarchyScopeRel]-(:Equipment)
+RETURN path
+```
+
+Then right-click any node and choose **Expand selected** to follow the graph.
+[Exploring the OPC UA Metadata as a Graph](./tutorial-neo4j-graph.md) explains the
+graph model, the viewer, more queries, and how to add your own assets and models.
+
+**i3X or Neo4j?** i3X is a standardised API that includes the live and historical
+values, derived from InfluxDB on request. Neo4j holds no values, but also contains
+the type definitions behind the data, and can be queried freely and visually. Use
+i3X to build interoperable clients, and Neo4j to explore how things are related.
+
 ## Asking Questions with AI (MCP)
 
 Everything above assumes a human driving a UI or writing a query. **UA Cloud AI**
@@ -1893,6 +1941,7 @@ Step-by-step guides live in their own files to keep this README readable:
 | [Onboarding an OPC UA Device](./tutorial-onboarding-opcua-device.md) | Connect UA Cloud Publisher to an OPC UA server and publish its nodes. |
 | [Onboarding a Non-OPC UA Device](./tutorial-onboarding-non-opcua-device.md) | Map a non-OPC UA asset into OPC UA with a W3C WoT Thing Description. |
 | [Querying Data in the InfluxDB Dashboard](./tutorial-influxdb-queries.md) | Explore the telemetry with Flux queries and build InfluxDB dashboards. |
+| [Exploring the OPC UA Metadata as a Graph](./tutorial-neo4j-graph.md) | Visualize the metadata, the Station nodeset and the ISA-95 models in Neo4j Browser, and query how they are linked. |
 | [Dashboards with Grafana](./tutorial-grafana-dashboards.md) | Use the pre-provisioned InfluxDB data source and dashboards. |
 | [Calculating OEE](./tutorial-oee.md) | Compute Availability, Performance, Quality and OEE per station and for the whole line, and chart it in Grafana. |
 | [Importing an OPC UA Information Model](./tutorial-import-information-model.md) | Load a model from the UA Cloud Library into InfluxDB. |
@@ -1927,7 +1976,8 @@ and what to change before an internet-exposed or production deployment.
       |  Boundary A: device <-> edge                                    | (OPC UA server :4840)
       v                                                                 v
 [UA Cloud Publisher] --(MQTT/TLS :8883, user/pass)--> [Mosquitto] --(MQTT/TLS)--> [Telegraf] --(HTTP + token)--> [InfluxDB]
-      ^                                                  ^   ^                                                        ^   ^
+      ^                                                  ^   ^                        |                               ^   ^
+      |                                                  |   |                        +--(metadata)--> [Neo4j :7474]  |   |
       |                            [UA Cloud Commander] -+   |  (commands/responses)                                  |   |
       |                            [UA Cloud Action] --------+--(reads InfluxDB threshold, publishes commands)--------+   |
       |                                                                                                    [Grafana] -----+ (query token)
@@ -1941,7 +1991,7 @@ and what to change before an internet-exposed or production deployment.
       |   [AI agent / MCP client] --(MCP over HTTPS, basic auth)--> [UA Cloud AI] --+--> [i3X :8084]
       |            Boundary D: AI client <-> plant (read-only)                      +--> [UA Cloud Action Web API :8082]
       |
-      |  Boundary B: operator <-> web UIs (:8080/:8081/:8086/:3000/:9443, basic auth)
+      |  Boundary B: operator <-> web UIs (:8080/:8081/:8086/:7474/:7687/:3000/:9443, basic auth)
       |              UA Cloud Action, Cloud Library, i3X and UA Cloud AI are ClusterIP-only and reachable
       |              ONLY through the TLS-terminating ingress (cloudaction|cloudlibrary|i3x|cloudai .plant.local)   |
       +----------- Boundary C: node/cluster host (K3s + Portainer cluster-admin, hostPath volumes) -----------------------+
@@ -1956,7 +2006,8 @@ it), the broker's private key, the
 Portainer `cluster-admin` ServiceAccount token (full control of the cluster), and
 the K3s node itself (root of trust for all `hostPath` data). The **i3X API**
 (`i3x.plant.local`) is a further read path to the same telemetry, so it inherits the value
-of the data it exposes. **UA Cloud AI** is a read path on top of
+of the data it exposes. The **Neo4j graph** holds no measured values, but it is a map
+of the plant: every server, its location, and every variable it publishes. **UA Cloud AI** is a read path on top of
 *both* APIs, so it inherits the union of what they expose — and because it is
 driven in natural language, it lowers the expertise needed to exploit that access.
 Note also that **Boundary D extends outside the cluster entirely** whenever the
@@ -1990,7 +2041,7 @@ configuration. The residual risk is the part to act on: see
 **Mitigations already in place**
 
 - MQTT broker requires username/password (`allow_anonymous false`)
-- Most web UIs require login (the .NET ones over HTTPS through the ingress; InfluxDB, Grafana and Portainer on the node IP)
+- Most web UIs require login (the .NET ones over HTTPS through the ingress; InfluxDB, Neo4j, Grafana and Portainer on the node IP)
 - The **UA Cloud Action web UI and OPC UA Web API mandate HTTP Basic authentication on every request (no anonymous access)**
 - OPC UA supports certificate exchange between Publisher/Commander and server
 - The Cloud Library requires an account to upload, and its API is authenticated with `ServiceUsername`/`ServicePassword`
@@ -2023,6 +2074,7 @@ configuration. The residual risk is the part to act on: see
 - Tampering with `hostPath` config/cert files on the node
 - Editing the ConfigMaps
 - **Altering the imported `opcua_model` data** or the model importer script
+- **Altering the Neo4j graph**, directly or by publishing forged metadata messages, so that a value appears to belong to another machine
 - A malicious command writing/actuating an OPC UA node via Commander
 - Writing Modbus coils/registers on the simulated device
 - **Forging or altering a stored Digital Product Passport** so a product appears to have a lower carbon footprint than it does, or uploading a malicious nodeset that is then trusted as the definition of what a machine reports
@@ -2038,7 +2090,7 @@ configuration. The residual risk is the part to act on: see
 **Residual risk / gaps**
 
 - Telegraf and UA Cloud Action use TLS verification skip (`insecure_skip_verify` / `MQTT_TLS_INSECURE=true`), so a man-in-the-middle with any cert is accepted
-- `hostPath` volumes (`/influxdb2`, `/cloudlib-postgres`, `/cloudlib-dpkeys`, `/translator/*`, `/publisher/*`, `/commander/*`, `/productionline/*`, `/mosquitto`, `/portainer`, `/grafana`) are writable by anyone with node access
+- `hostPath` volumes (`/influxdb2`, `/neo4j`, `/cloudlib-postgres`, `/cloudlib-dpkeys`, `/translator/*`, `/publisher/*`, `/commander/*`, `/productionline/*`, `/mosquitto`, `/portainer`, `/grafana`) are writable by anyone with node access
 - No message signing on payloads
 - Commander performs Writes/MethodCalls with no per-action authorization
 - **Stored Digital Product Passports are not signed or provenance-checked, and because registration is open any account can upload one, so a passport carries no cryptographic proof of origin**
@@ -2109,7 +2161,8 @@ configuration. The residual risk is the part to act on: see
 - **The PostgreSQL data directory is an unencrypted `hostPath` and the database password is the shared `IOT_PASSWORD`**
 - **Traffic inside the cluster is still plain HTTP** — TLS stops at the ingress, so anything able to observe pod-to-pod traffic (or a compromised pod) still sees credentials and data in the clear; mTLS or a service mesh would be needed to close this
 - **The TLS certificate is self-signed**, so it provides encryption but no identity assurance, and users are trained to click through the browser warning
-- InfluxDB, Grafana, MQTT Explorer and Portainer's HTTP port are still exposed directly on the node IP without TLS
+- InfluxDB, Neo4j (HTTP and Bolt), Grafana, MQTT Explorer and Portainer's HTTP port are still exposed directly on the node IP without TLS
+- **The Neo4j graph reveals the structure of the plant in a single query**, and its password, the shared `IOT_PASSWORD`, crosses the network unencrypted
 - **The Edge Translator's non-HTTP listeners stay on the node**: OPC UA (`4840`), LoRaWAN (`5000`/`5001`) and OCPP (`19520`/`19521`) cannot be carried by an HTTP ingress, so they depend on their own protocol-level security rather than this TLS layer
 - **The i3X Swagger UI and `/v1/info` are exempt from authentication**, so anyone who can reach the ingress can enumerate the full API surface and read the server's capabilities before authenticating
 - **UA Cloud AI's `/health` endpoint is likewise unauthenticated**, confirming the service exists to an unauthenticated scanner (it returns no plant data)
@@ -2137,6 +2190,7 @@ configuration. The residual risk is the part to act on: see
 - The importer is a short-lived Job with `ttlSecondsAfterFinished`
 - **UA Cloud Action has a built-in rate limiter that bounds how often it actuates**
 - The Modbus simulator declares CPU/memory `requests`/`limits`
+- Neo4j has a memory limit and a capped transaction log, and Telegraf reads the metadata topic separately for each database, so a stopped or overloaded Neo4j does not hold up InfluxDB
 - The Data Processor polls on a fixed interval rather than continuously
 - i3X caches metadata (`I3X_METADATA_CACHE_SECONDS`) and bounds its browse and latest-value lookups to fixed time ranges rather than scanning the whole bucket
 - UA Cloud AI caps results per call (`MCP_MAX_RESULTS`) and bounds every backend request with a timeout (`HTTP_TIMEOUT_SECONDS`), so one tool call cannot hang indefinitely
@@ -2150,6 +2204,7 @@ configuration. The residual risk is the part to act on: see
 - A single node is a single point of failure
 - The broker persists to `hostPath` (`/mosquitto`), reducing message loss on restart though the single node remains a SPOF
 - UA Cloud Action's rate limit still needs tuning for your environment
+- **Neo4j has no query timeout configured**, so one expensive query can occupy it until it is cancelled
 - **No rate limit or result cap on the i3X API**, so a client may open many concurrent `stream` subscriptions or request unbounded history ranges
 - **UA Cloud AI has no rate limiter**, so while each individual call is capped, nothing bounds how many calls an agent makes per second
 
@@ -2178,6 +2233,7 @@ configuration. The residual risk is the part to act on: see
 - Containers run with default (often root) user and no `securityContext`
 - No `NetworkPolicy` isolation between pods
 - The InfluxDB token is an all-powerful admin token
+- **The Neo4j Community edition has no roles**: Telegraf, the seed Job and everyone who uses Neo4j Browser log in as the same administrator and can change or delete the graph
 - **UA Data Processor only ever reads, but is handed the same admin token rather than a read-only one**
 - **Portainer is bound to `cluster-admin`, so compromising it compromises the cluster**
 - **The Cloud Library's API account shares the single `IOT_PASSWORD` used everywhere else, so one leaked credential grants model-store write access**
@@ -2194,7 +2250,7 @@ deployment. Prioritize the items marked **(High)**.
 
 1. **Use unique, per-service credentials (High).** Replace the single shared
    `IOT_USERNAME` / `IOT_PASSWORD` with distinct identities for the Translator UI,
-   Publisher UI, broker client, and InfluxDB admin. Store them in a real secrets
+   Publisher UI, broker client, InfluxDB admin, and Neo4j. Store them in a real secrets
    manager (e.g. HashiCorp Vault, Sealed Secrets, or an external secrets
    operator) rather than plain-text env vars.
 2. **Deploy trusted TLS certificates and enforce verification (High).** Replace
@@ -2205,9 +2261,10 @@ deployment. Prioritize the items marked **(High)**.
    TLS-terminating ingress (see [Enabling TLS](#enabling-tls)), but with a
    **self-signed** certificate that encrypts without proving identity — replace
    it with one from your own CA, ideally issued and renewed automatically by
-   **cert-manager**. Grafana, InfluxDB, MQTT Explorer and Portainer's HTTP port
-   are still exposed directly on the node IP without TLS; move them behind the
-   same ingress. Consider mTLS or a service mesh for pod-to-pod traffic, which
+   **cert-manager**. Grafana, InfluxDB, Neo4j, MQTT Explorer and Portainer's HTTP
+   port are still exposed directly on the node IP without TLS; move them behind the
+   same ingress. Neo4j's Bolt port is not plain HTTP, so enable TLS for it in Neo4j
+   itself, or stop exposing it and let only in-cluster clients use the database. Consider mTLS or a service mesh for pod-to-pod traffic, which
    is still plain HTTP.
 3. **Enable mutual TLS (mTLS) or per-client auth on the broker.** Configure
    Mosquitto to authenticate publishers/subscribers by client certificate in
@@ -2265,7 +2322,7 @@ deployment. Prioritize the items marked **(High)**.
    `allowPrivilegeEscalation: false`) and set CPU/memory `requests`/`limits` to
    contain resource-exhaustion and blast radius.
 10. **Protect data at rest.** Enable encryption at rest for the node's disk
-   (`/influxdb2`, `/cloudlib-postgres` and the other `hostPath` volumes) and for
+   (`/influxdb2`, `/neo4j`, `/cloudlib-postgres` and the other `hostPath` volumes) and for
    Kubernetes Secrets (e.g. a KMS provider or an encrypted etcd). Replace ad-hoc
    `hostPath` volumes with managed `PersistentVolumeClaims` where possible. Note
    that `/cloudlib-postgres` holds the Cloud Library's account password hashes
